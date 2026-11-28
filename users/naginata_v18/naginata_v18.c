@@ -126,6 +126,98 @@ typedef struct {
   void (*func)(void);
 } naginata_kanamap;
 
+// 内部関数の前方宣言
+static void ng_type(NGList *);
+static void naginata_clear(void);
+static int number_of_matches(NGList *);
+static int number_of_candidates(NGList *);
+static void ng_send_unicode_string_P(const char *);
+static bool process_modifier(uint16_t, keyrecord_t *);
+static bool enable_naginata(uint16_t, keyrecord_t *);
+
+static void nofunc(void);
+
+static void ng_cut(void);
+static void ng_copy(void);
+static void ng_paste(void);
+static void ng_up(uint8_t);
+static void ng_down(uint8_t);
+static void ng_left(uint8_t);
+static void ng_right(uint8_t);
+static void ng_home(void);
+static void ng_end(void);
+static void ng_katakana(void);
+static void ng_save(void);
+static void ng_hiragana(void);
+static void ng_redo(void);
+static void ng_undo(void);
+static void ng_saihenkan(void);
+static void ng_eof(void);
+
+static void ng_T(void);
+static void ng_Y(void);
+static void ng_ST(void);
+static void ng_SY(void);
+
+static void ngh_DFY(void);
+static void ngh_DFU(void);
+static void ngh_DFI(void);
+static void ngh_DFP(void);
+static void ngh_DFH(void);
+static void ngh_DFJ(void);
+static void ngh_DFK(void);
+static void ngh_DFL(void);
+static void ngh_DFSCLN(void);
+static void ngh_DFN(void);
+static void ngh_DFM(void);
+static void ngh_DFCOMM(void);
+static void ngh_DFDOT(void);
+static void ngh_DFSLSH(void);
+static void ngh_JKQ(void);
+static void ngh_JKW(void);
+static void ngh_JKR(void);
+static void ngh_JKT(void);
+static void ngh_JKA(void);
+static void ngh_JKS(void);
+static void ngh_JKD(void);
+static void ngh_JKF(void);
+static void ngh_JKG(void);
+static void ngh_JKZ(void);
+static void ngh_JKX(void);
+static void ngh_JKC(void);
+static void ngh_JKV(void);
+static void ngh_JKB(void);
+static void ngh_CVY(void);
+static void ngh_CVU(void);
+static void ngh_CVI(void);
+static void ngh_CVO(void);
+static void ngh_CVP(void);
+static void ngh_CVH(void);
+static void ngh_CVJ(void);
+static void ngh_CVK(void);
+static void ngh_CVL(void);
+static void ngh_CVSCLN(void);
+static void ngh_CVN(void);
+static void ngh_CVM(void);
+static void ngh_CVCOMM(void);
+static void ngh_CVDOT(void);
+static void ngh_CVSLSH(void);
+static void ngh_MCQ(void);
+static void ngh_MCW(void);
+static void ngh_MCE(void);
+static void ngh_MCR(void);
+static void ngh_MCT(void);
+static void ngh_MCA(void);
+static void ngh_MCS(void);
+static void ngh_MCD(void);
+static void ngh_MCF(void);
+static void ngh_MCG(void);
+static void ngh_MCZ(void);
+static void ngh_MCX(void);
+static void ngh_MCC(void);
+static void ngh_MCV(void);
+static void ngh_MCB(void);
+
 
 const PROGMEM naginata_kanamap ngdickana[] = {
   {.shift = 0UL        , .douji = B_SHFT         , .kana = " "                                           , .func = nofunc },
@@ -426,7 +518,7 @@ void ng_set_unicode_mode(uint8_t os) {
   }
 }
 
-void tategaki_toggle() {
+void tategaki_toggle(void) {
   naginata_config.tategaki ^= 1;
   eeconfig_update_user(naginata_config.raw);
 }
@@ -451,7 +543,7 @@ void ng_show_os(void) {
 }
 
 #define MAX_STRLEN 40
-void ng_send_unicode_string_P(const char *pstr) {
+static void ng_send_unicode_string_P(const char *pstr) {
   // 修正: 終端NUL分の1バイトを確保。以前はstr[MAX_STRLEN]でlen==MAX_STRLENの
   //       ときにstrcpy_Pがスタックを1バイト破壊していた
   if (strlen_P(pstr) > MAX_STRLEN) return;
@@ -478,7 +570,7 @@ void ng_send_unicode_string_P(const char *pstr) {
 // get_mods()がうまく動かない
 static int n_modifier = 0;
 
-bool process_modifier(uint16_t keycode, keyrecord_t *record) {
+static bool process_modifier(uint16_t keycode, keyrecord_t *record) {
   if (IS_MODIFIER_KEYCODE(keycode) || IS_QK_MOD_TAP(keycode)) {
     if (record->event.pressed) {
       n_modifier++;
@@ -499,7 +591,7 @@ static uint16_t fghj_buf = 0; // 押しているJかKのキーコード
 static uint8_t nkeypress = 0; // 同時にキーを押している数
 
 // 薙刀式の起動処理(容量が大きいCOMBOを使わない)
-bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
+static bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
   // キープレス
   if (record->event.pressed) {
     nkeypress++;
@@ -565,7 +657,7 @@ bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
 }
 
 // バッファをクリアする
-void naginata_clear(void) {
+static void naginata_clear(void) {
   initializeListArray(&nginput);
   n_modifier = 0;
   nkeypress = 0;
@@ -609,23 +701,18 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
       case NGSW_WIN:
         switchOS(NG_WIN);
         return false;
-        break;
       case NGSW_MAC:
         switchOS(NG_MAC);
         return false;
-        break;
       case NGSW_LNX:
         switchOS(NG_LINUX);
         return false;
-        break;
       case NG_SHOS:
         ng_show_os();
         return false;
-        break;
       case NG_TAYO:
         tategaki_toggle();
         return false;
-        break;
     }
   }
 
@@ -654,15 +741,16 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
         last_press_time = record->event.time;
         NGList a;
         NGList b;
+        bool added = false;
         if (nginput.size > 0) {
           copyList(&(nginput.elements[nginput.size - 1]), &a);
           copyList(&a, &b);
-          addToList(&b, keycode);
+          added = addToList(&b, keycode);
         }
 
         // 前のキーとの同時押しの可能性があるなら前に足す
         // 同じキー連打を除外
-        if (nginput.size > 0 && a.elements[a.size - 1] != keycode && number_of_candidates(&b) > 0) {
+        if (nginput.size > 0 && added && a.elements[a.size - 1] != keycode && number_of_candidates(&b) > 0) {
           removeFromListArrayAt(&nginput, nginput.size - 1);
           addToListArray(&nginput, &b);
         // 前のキーと同時押しはない
@@ -803,12 +891,12 @@ void naginata_task(void) {
   }
 }
 
-void housekeeping_task_user(void) {
+__attribute__((weak)) void housekeeping_task_user(void) {
   naginata_task();
 }
 
 // キー入力を文字に変換して出力する
-void ng_type(NGList *keys) {
+static void ng_type(NGList *keys) {
   #if defined(CONSOLE_ENABLE)
     uprintf(">ng_type size=%u\n", keys->size);
   #endif
@@ -934,7 +1022,7 @@ static int count_kana_entries(NGList *keys, bool exact_match) {
   return count;
 }
 
-int number_of_matches(NGList *keys) {
+static int number_of_matches(NGList *keys) {
   #if defined(CONSOLE_ENABLE)
     uprintf(">number_of_matches\n");
   #endif
@@ -947,7 +1035,7 @@ int number_of_matches(NGList *keys) {
   return result;
 }
 
-int number_of_candidates(NGList *keys) {
+static int number_of_candidates(NGList *keys) {
   #if defined(CONSOLE_ENABLE)
     uprintf(">number_of_candidates\n");
   #endif
@@ -960,44 +1048,44 @@ int number_of_candidates(NGList *keys) {
   return result;
 }
 
-void nofunc(void) {}
+static void nofunc(void) {}
 
-void ng_T(void) {
+static void ng_T(void) {
   ng_left(1);
 }
 
-void ng_Y(void) {
+static void ng_Y(void) {
   ng_right(1);
 }
 
-void ng_ST(void) {
+static void ng_ST(void) {
   register_code(KC_LSFT);
   ng_left(1);
   unregister_code(KC_LSFT);
 }
 
-void ng_SY(void) {
+static void ng_SY(void) {
   register_code(KC_LSFT);
   ng_right(1);
   unregister_code(KC_LSFT);
 }
 
-void ngh_DFY(void) {
+static void ngh_DFY(void) {
   ng_home();
 }
 
-void ngh_DFU(void) {
+static void ngh_DFU(void) {
   register_code(KC_LSFT);
   ng_end();
   unregister_code(KC_LSFT);
   tap_code(KC_BSPC);
 }
 
-void ngh_DFI(void) {
+static void ngh_DFI(void) {
   ng_saihenkan();
 }
 
-void ngh_DFP(void) {
+static void ngh_DFP(void) {
   register_code(KC_LSFT);
   tap_code(KC_ESC);
   tap_code(KC_ESC);
@@ -1005,196 +1093,196 @@ void ngh_DFP(void) {
   unregister_code(KC_LSFT);
 }
 
-void ngh_DFH(void) {
+static void ngh_DFH(void) {
   tap_code(KC_ENT);
   ng_end();
 }
 
-void ngh_DFJ(void) {
+static void ngh_DFJ(void) {
   ng_up(1);
 }
 
-void ngh_DFK(void) {
+static void ngh_DFK(void) {
   register_code(KC_LSFT);
   ng_up(1);
   unregister_code(KC_LSFT);
 }
 
-void ngh_DFL(void) {
+static void ngh_DFL(void) {
   register_code(KC_LSFT);
   ng_up(7);
   unregister_code(KC_LSFT);
 }
 
-void ngh_DFSCLN(void) {
+static void ngh_DFSCLN(void) {
   ng_katakana();
 }
 
-void ngh_DFN(void) {
+static void ngh_DFN(void) {
   ng_end();
 }
 
-void ngh_DFM(void) {
+static void ngh_DFM(void) {
   ng_down(1);
 }
 
-void ngh_DFCOMM(void) {
+static void ngh_DFCOMM(void) {
   register_code(KC_LSFT);
   ng_down(1);
   unregister_code(KC_LSFT);
 }
 
-void ngh_DFDOT(void) {
+static void ngh_DFDOT(void) {
   register_code(KC_LSFT);
   ng_down(7);
   unregister_code(KC_LSFT);
 }
 
-void ngh_DFSLSH(void) {
+static void ngh_DFSLSH(void) {
   ng_hiragana();
 }
 
-void ngh_JKQ(void) {
+static void ngh_JKQ(void) {
   ng_eof();
 }
 
-void ngh_JKW(void) {
+static void ngh_JKW(void) {
   ng_send_unicode_string_P(PSTR("／"));
 }
 
-void ngh_JKR(void) {
+static void ngh_JKR(void) {
   ng_save();
 }
 
-void ngh_JKT(void) {
+static void ngh_JKT(void) {
   tap_code(KC_SLASH);
 }
 
-void ngh_JKA(void) {
+static void ngh_JKA(void) {
   ng_send_unicode_string_P(PSTR("……"));
 }
 
-void ngh_JKS(void) {
+static void ngh_JKS(void) {
   ng_send_unicode_string_P(PSTR("『"));
 }
 
-void ngh_JKD(void) {
+static void ngh_JKD(void) {
   ng_send_unicode_string_P(PSTR("？"));
 }
 
-void ngh_JKF(void) {
+static void ngh_JKF(void) {
   ng_send_unicode_string_P(PSTR("「"));
 }
 
-void ngh_JKG(void) {
+static void ngh_JKG(void) {
   ng_send_unicode_string_P(PSTR("（"));
 }
 
-void ngh_JKZ(void) {
+static void ngh_JKZ(void) {
   ng_send_unicode_string_P(PSTR("――"));
 }
 
-void ngh_JKX(void) {
+static void ngh_JKX(void) {
   ng_send_unicode_string_P(PSTR("』"));
 }
 
-void ngh_JKC(void) {
+static void ngh_JKC(void) {
   ng_send_unicode_string_P(PSTR("！"));
 }
 
-void ngh_JKV(void) {
+static void ngh_JKV(void) {
   ng_send_unicode_string_P(PSTR("」"));
 }
 
-void ngh_JKB(void) {
+static void ngh_JKB(void) {
   ng_send_unicode_string_P(PSTR("）"));
 }
 
-void ngh_CVY(void) {
+static void ngh_CVY(void) {
   register_code(KC_LSFT);
   ng_home();
   unregister_code(KC_LSFT);
 }
 
-void ngh_CVU(void) {
+static void ngh_CVU(void) {
   ng_cut();
 }
 
-void ngh_CVI(void) {
+static void ngh_CVI(void) {
   ng_saihenkan();
 }
 
-void ngh_CVO(void) {
+static void ngh_CVO(void) {
   ng_paste();
 }
 
-void ngh_CVP(void) {
+static void ngh_CVP(void) {
   ng_undo();
 }
 
-void ngh_CVH(void) {
+static void ngh_CVH(void) {
   ng_copy();
 }
 
-void ngh_CVJ(void) {
+static void ngh_CVJ(void) {
   ng_left(1);
 }
 
-void ngh_CVK(void) {
+static void ngh_CVK(void) {
   ng_right(1);
 }
 
-void ngh_CVL(void) {
+static void ngh_CVL(void) {
   register_code(KC_LSFT);
   ng_left(7);
   unregister_code(KC_LSFT);
 }
 
-void ngh_CVSCLN(void) {
+static void ngh_CVSCLN(void) {
   register_code(KC_LSFT);
   ng_right(7);
   unregister_code(KC_LSFT);
 }
 
-void ngh_CVN(void) {
+static void ngh_CVN(void) {
   register_code(KC_LSFT);
   ng_end();
   unregister_code(KC_LSFT);
 }
 
-void ngh_CVM(void) {
+static void ngh_CVM(void) {
   register_code(KC_LSFT);
   ng_left(1);
   unregister_code(KC_LSFT);
 }
 
-void ngh_CVCOMM(void) {
+static void ngh_CVCOMM(void) {
   register_code(KC_LSFT);
   ng_right(1);
   unregister_code(KC_LSFT);
 }
 
-void ngh_CVDOT(void) {
+static void ngh_CVDOT(void) {
   ng_end();
   register_code(KC_LSFT);
   ng_home();
   unregister_code(KC_LSFT);
 }
 
-void ngh_CVSLSH(void) {
+static void ngh_CVSLSH(void) {
   ng_redo();
 }
 
-void ngh_MCQ(void) {
+static void ngh_MCQ(void) {
   ng_send_unicode_string_P(PSTR("｜"));
 }
 
-void ngh_MCW(void) {
+static void ngh_MCW(void) {
   ng_send_unicode_string_P(PSTR("　　　×　　　×　　　×"));
   tap_code(KC_ENT);
 }
 
-void ngh_MCE(void) {
+static void ngh_MCE(void) {
   ng_home();
   ng_right(1);
   ng_end();
@@ -1203,26 +1291,26 @@ void ngh_MCE(void) {
   ng_left(1);
 }
 
-void ngh_MCR(void) {
+static void ngh_MCR(void) {
   ng_home();
   tap_code(KC_ENT);
   tap_code(KC_SPC);
   ng_left(1);
 }
 
-void ngh_MCT(void) {
+static void ngh_MCT(void) {
   ng_send_unicode_string_P(PSTR("○"));
 }
 
-void ngh_MCA(void) {
+static void ngh_MCA(void) {
   ng_send_unicode_string_P(PSTR("《"));
 }
 
-void ngh_MCS(void) {
+static void ngh_MCS(void) {
   ng_send_unicode_string_P(PSTR("【"));
 }
 
-void ngh_MCD(void) {
+static void ngh_MCD(void) {
   ng_home();
   ng_right(1);
   ng_end();
@@ -1233,7 +1321,7 @@ void ngh_MCD(void) {
   ng_left(1);
 }
 
-void ngh_MCF(void) {
+static void ngh_MCF(void) {
   ng_home();
   tap_code(KC_ENT);
   tap_code(KC_SPC);
@@ -1242,38 +1330,38 @@ void ngh_MCF(void) {
   ng_left(1);
 }
 
-void ngh_MCG(void) {
+static void ngh_MCG(void) {
   tap_code(KC_SPC);
   tap_code(KC_SPC);
   tap_code(KC_SPC);
 }
 
-void ngh_MCZ(void) {
+static void ngh_MCZ(void) {
   ng_send_unicode_string_P(PSTR("》"));
 }
 
-void ngh_MCX(void) {
+static void ngh_MCX(void) {
   ng_send_unicode_string_P(PSTR("】"));
 }
 
-void ngh_MCC(void) {
+static void ngh_MCC(void) {
   ng_send_unicode_string_P(PSTR("」"));
   tap_code(KC_ENT);
 }
 
-void ngh_MCV(void) {
+static void ngh_MCV(void) {
   ng_send_unicode_string_P(PSTR("」"));
   tap_code(KC_ENT);
   ng_send_unicode_string_P(PSTR("「"));
 }
 
-void ngh_MCB(void) {
+static void ngh_MCB(void) {
   ng_send_unicode_string_P(PSTR("」"));
   tap_code(KC_ENT);
   tap_code(KC_SPC);
 }
 
-void ng_cut() {
+static void ng_cut(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1285,7 +1373,7 @@ void ng_cut() {
   }
 }
 
-void ng_copy() {
+static void ng_copy(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1297,7 +1385,7 @@ void ng_copy() {
   }
 }
 
-void ng_paste() {
+static void ng_paste(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1315,31 +1403,31 @@ void ng_paste() {
 }
 
 
-void ng_up(uint8_t c) {
+static void ng_up(uint8_t c) {
   for (uint8_t i = 0; i < c; i++) {
     tap_code(KC_UP);
   }
 }
 
-void ng_down(uint8_t c) {
+static void ng_down(uint8_t c) {
   for (uint8_t i = 0; i < c; i++) {
     tap_code(KC_DOWN);
   }
 }
 
-void ng_left(uint8_t c) {
+static void ng_left(uint8_t c) {
   for (uint8_t i = 0; i < c; i++) {
     tap_code(KC_LEFT);
   }
 }
 
-void ng_right(uint8_t c) {
+static void ng_right(uint8_t c) {
   for (uint8_t i = 0; i < c; i++) {
     tap_code(KC_RIGHT);
   }
 }
 
-void ng_prev_char() {
+static __attribute__((unused)) void ng_prev_char(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1355,7 +1443,7 @@ void ng_prev_char() {
     }
 }
 
-void ng_next_char() {
+static __attribute__((unused)) void ng_next_char(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1371,7 +1459,7 @@ void ng_next_char() {
     }
 }
 
-void ng_next_row() {
+static __attribute__((unused)) void ng_next_row(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1387,7 +1475,7 @@ void ng_next_row() {
     }
 }
 
-void ng_prev_row() {
+static __attribute__((unused)) void ng_prev_row(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1403,7 +1491,7 @@ void ng_prev_row() {
     }
 }
 
-void ng_home() {
+static void ng_home(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1415,7 +1503,7 @@ void ng_home() {
   }
 }
 
-void ng_end() {
+static void ng_end(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1427,7 +1515,7 @@ void ng_end() {
   }
 }
 
-void ng_katakana() {
+static void ng_katakana(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1439,7 +1527,7 @@ void ng_katakana() {
   }
 }
 
-void ng_save() {
+static void ng_save(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1451,7 +1539,7 @@ void ng_save() {
   }
 }
 
-void ng_hiragana() {
+static void ng_hiragana(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1463,7 +1551,7 @@ void ng_hiragana() {
   }
 }
 
-void ng_redo() {
+static void ng_redo(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1475,7 +1563,7 @@ void ng_redo() {
   }
 }
 
-void ng_undo() {
+static void ng_undo(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1487,7 +1575,7 @@ void ng_undo() {
   }
 }
 
-void ng_saihenkan() {
+static void ng_saihenkan(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
@@ -1500,7 +1588,7 @@ void ng_saihenkan() {
   }
 }
 
-void ng_eof() {
+static void ng_eof(void) {
   switch (naginata_config.os) {
     case NG_WIN:
     case NG_LINUX:
