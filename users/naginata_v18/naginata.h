@@ -27,6 +27,15 @@ void naginata_task(void);
 void naginata_on(void);
 void naginata_off(void);
 bool naginata_state(void);
+// ホスト(Ishizuki)のかな/英数に合わせる。かな⇔英数のキーは送出しない
+void naginata_sync_state(bool);
+// raw HID連動のオン/オフ切り替え・設定・状態取得(EEPROMに保存)
+void naginata_hid_sync_toggle(void);
+void naginata_set_hid_sync(bool);
+bool naginata_hid_sync_state(void);
+#ifdef RAW_ENABLE
+void naginata_hid_receive(uint8_t *, uint8_t);
+#endif
 
 void switchOS(uint8_t);
 void ng_set_unicode_mode(uint8_t);
@@ -78,6 +87,7 @@ typedef enum naginata_keycodes {
   NGSW_LNX,
   NG_SHOS,
   NG_TAYO,
+  NG_HIDS,
 
   NG_SAFE_RANGE,
 } NGKEYS;
@@ -88,6 +98,7 @@ typedef union {
   struct {
     uint8_t os;
     bool tategaki :1;
+    bool hid_sync_off :1; // 0: raw HID連動オン(既定), 1: オフ
   };
 } user_config_t;
 

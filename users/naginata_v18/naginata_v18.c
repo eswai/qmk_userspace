@@ -468,29 +468,65 @@ void set_naginata(uint8_t layer, uint16_t *onk, uint16_t *offk) {
   if (naginata_config.os != NG_WIN && naginata_config.os != NG_MAC && naginata_config.os != NG_LINUX) {
     naginata_config.os = NG_WIN;
     naginata_config.tategaki = 1;
+    naginata_config.hid_sync_off = 0;
     eeconfig_update_user(naginata_config.raw);
   }
   ng_set_unicode_mode(naginata_config.os);
 }
 
+// 内部状態(フラグとレイヤー)だけを切り替える。ホストにはキーを送らない
+static void ng_apply_state(bool on) {
+  is_naginata = on;
+  naginata_clear();
+  if (on) {
+    layer_on(naginata_layer);
+  } else {
+    layer_off(naginata_layer);
+  }
+}
+
 // 薙刀式をオン
 void naginata_on(void) {
-  is_naginata = true;
-  naginata_clear();
-  layer_on(naginata_layer);
+  ng_apply_state(true);
 
-  tap_code(KC_LANGUAGE_1); // Mac
-  tap_code(KC_INTERNATIONAL_4); // Win
+  if (naginata_config.os == NG_MAC) {
+    tap_code(KC_LANGUAGE_1); // かな
+  } else {
+    tap_code(KC_INTERNATIONAL_4); // 変換
+  }
 }
 
 // 薙刀式をオフ
 void naginata_off(void) {
-  is_naginata = false;
-  naginata_clear();
-  layer_off(naginata_layer);
+  ng_apply_state(false);
 
-  tap_code(KC_LANGUAGE_2); // Mac
-  tap_code(KC_INTERNATIONAL_5); // Win
+  if (naginata_config.os == NG_MAC) {
+    tap_code(KC_LANGUAGE_2); // 英数
+  } else {
+    tap_code(KC_INTERNATIONAL_5); // 無変換
+  }
+}
+
+// ホストのIME状態に合わせる(Ishizukiからのraw HID通知で呼ばれる)。
+// かな/英数のキーを送り返さないので、ホストとの間でループしない
+void naginata_sync_state(bool on) {
+  if (naginata_config.hid_sync_off) return;
+  if (is_naginata == on) return;
+  ng_apply_state(on);
+}
+
+void naginata_hid_sync_toggle(void) {
+  naginata_config.hid_sync_off ^= 1;
+  eeconfig_update_user(naginata_config.raw);
+}
+
+void naginata_set_hid_sync(bool enable) {
+  naginata_config.hid_sync_off = enable ? 0 : 1;
+  eeconfig_update_user(naginata_config.raw);
+}
+
+bool naginata_hid_sync_state(void) {
+  return !naginata_config.hid_sync_off;
 }
 
 // 薙刀式のon/off状態を返す
@@ -540,6 +576,13 @@ void ng_show_os(void) {
   } else {
     send_string("/yoko");
   }
+#ifdef RAW_ENABLE
+  if (naginata_hid_sync_state()) {
+    send_string("/hid");
+  } else {
+    send_string("/nohid");
+  }
+#endif
 }
 
 #define MAX_STRLEN 40
@@ -712,6 +755,9 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
         return false;
       case NG_TAYO:
         tategaki_toggle();
+        return false;
+      case NG_HIDS:
+        naginata_hid_sync_toggle();
         return false;
     }
   }
