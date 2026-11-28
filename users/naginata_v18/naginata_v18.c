@@ -34,6 +34,7 @@ static int8_t n_pressed_keys; // 押しているキーの数
 static uint16_t last_press_time; // 最後に押した文字キーの押下時刻
 static uint16_t last_pressed_kc; // 最後に押した文字キーのキーコード
 static bool defer_flush; // 候補1件の確定出力をNG_MIN_OVERLAP_MS経過まで保留中
+static bool last_was_renzoku; // 末尾要素が連続シフトで結合されたものか
 
 // 31キーを32bitの各ビットに割り当てる
 #define B_Q    (1UL<<0)
@@ -544,22 +545,16 @@ bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
       if (IS_MODIFIER_KEYCODE(keycode)) {
         unregister_code(keycode);
       } else if (IS_QK_MOD_TAP(keycode)) {
-        if (keycode & (MOD_LCTL << 8))
-          unregister_code(KC_LEFT_CTRL);
-        if (keycode & (MOD_LSFT << 8))
-          unregister_code(KC_LEFT_SHIFT);
-        if (keycode & (MOD_LALT << 8))
-          unregister_code(KC_LEFT_ALT);
-        if (keycode & (MOD_LGUI << 8))
-          unregister_code(KC_LEFT_GUI);
-        if (keycode & (MOD_RCTL << 8))
-          unregister_code(KC_RIGHT_CTRL);
-        if (keycode & (MOD_RSFT << 8))
-          unregister_code(KC_RIGHT_SHIFT);
-        if (keycode & (MOD_RALT << 8))
-          unregister_code(KC_RIGHT_ALT);
-        if (keycode & (MOD_RGUI << 8))
-          unregister_code(KC_RIGHT_GUI);
+        uint8_t mods = QK_MOD_TAP_GET_MODS(keycode);
+        bool is_right = (mods & 0x10) != 0;
+        if (mods & MOD_LCTL)
+          unregister_code(is_right ? KC_RIGHT_CTRL : KC_LEFT_CTRL);
+        if (mods & MOD_LSFT)
+          unregister_code(is_right ? KC_RIGHT_SHIFT : KC_LEFT_SHIFT);
+        if (mods & MOD_LALT)
+          unregister_code(is_right ? KC_RIGHT_ALT : KC_LEFT_ALT);
+        if (mods & MOD_LGUI)
+          unregister_code(is_right ? KC_RIGHT_GUI : KC_LEFT_GUI);
       }
       return false;
     }
@@ -580,6 +575,7 @@ void naginata_clear(void) {
   last_press_time = 0;
   last_pressed_kc = 0;
   defer_flush = false;
+  last_was_renzoku = false;
 }
 
 // 薙刀式の入力処理
@@ -680,6 +676,7 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
       }
 
       // 連続シフト
+      bool renzoku = false;
       static const uint16_t rs[10][2] = {{NG_D, NG_F}, {NG_C, NG_V}, {NG_J, NG_K}, {NG_M, NG_COMM}, {NG_SHFT, 0}, {NG_SHFT2, 0}, {NG_F, 0}, {NG_V, 0}, {NG_J, 0}, {NG_M, 0}};
       uint32_t keyset = 0UL;
       for (int i = 0; i < nginput.elements[nginput.size - 1].size; i++) {
@@ -706,25 +703,27 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
 
         if (c <  0 && ((brs & pressed_keys) == brs) &&  (keyset & brs) != brs && number_of_matches(&rskc) >  0) {
           nginput.elements[nginput.size - 1] = rskc;
+          renzoku = true;
           break;
         }
       }
+      last_was_renzoku = renzoku;
 
       if (nginput.size > 1) {
         ng_type(&(nginput.elements[0]));
         removeFromListArrayAt(&nginput, 0);
         defer_flush = false;
       } else if (number_of_candidates(&(nginput.elements[0])) == 1) {
-        // 文字キー同士の結合は、重なり時間が閾値未満なら個別打鍵に分割される
+        // 文字キー2打鍵の結合は、重なり時間が閾値未満なら個別打鍵に分割される
         // 可能性があるため、確定出力を保留する(naginata_taskで閾値経過後に出力)。
-        // シフトキーとの結合は分割対象外なので従来通り即出力する
+        // シフトキーとの結合・3キー同時押し・連続シフトは分割対象外なので即出力する
         int n_moji = 0;
         for (int i = 0; i < nginput.elements[0].size; i++) {
           if (nginput.elements[0].elements[i] != NG_SHFT && nginput.elements[0].elements[i] != NG_SHFT2) {
             n_moji++;
           }
         }
-        if (NG_MIN_OVERLAP_MS > 0 && n_moji >= 2) {
+        if (NG_MIN_OVERLAP_MS > 0 && n_moji == 2 && !renzoku) {
           defer_flush = true;
         } else {
           ng_type(&(nginput.elements[0]));
@@ -743,10 +742,10 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
 
       // 先に押していた文字キーが、後から押した文字キーとの重なり閾値未満で
       // 離された場合(ロールオーバー)、同時押しではなく個別打鍵として分割する
-      if (NG_MIN_OVERLAP_MS > 0 && nginput.size > 0 &&
+      if (NG_MIN_OVERLAP_MS > 0 && nginput.size > 0 && !last_was_renzoku &&
           keycode != NG_SHFT && keycode != NG_SHFT2) {
         NGList *last = &(nginput.elements[nginput.size - 1]);
-        if (last->size >= 2 &&
+        if (last->size == 2 &&
             keycode != last_pressed_kc &&
             last->elements[last->size - 1] == last_pressed_kc &&
             includeList(last, keycode) >= 0 &&
@@ -774,7 +773,9 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
         }
         defer_flush = false;
       } else {
-        if (nginput.size > 0 && number_of_candidates(&(nginput.elements[0])) == 1) {
+        if (nginput.size > 0 &&
+            (!defer_flush || includeList(&(nginput.elements[0]), keycode) >= 0) &&
+            number_of_candidates(&(nginput.elements[0])) == 1) {
           ng_type(&(nginput.elements[0]));
           removeFromListArrayAt(&nginput, 0);
           defer_flush = false;
@@ -860,7 +861,7 @@ void ng_type(NGList *keys) {
 
 // Helper function for counting matches/candidates
 static int count_kana_entries(NGList *keys, bool exact_match) {
-  if (keys->size == 0) return 0;
+  if (keys->size == 0 || keys->size > 3) return 0;
 
   naginata_kanamap bngdickana;
   int count = 0;
