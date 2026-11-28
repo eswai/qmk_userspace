@@ -11,5 +11,3 @@ ifeq ($(strip $(RAW_ENABLE)), yes)
 SRC +=  naginata_hid.c
 endif
 SRC +=  twpair_on_jis.c
-SRC +=  nglist.c
-SRC +=  nglistarray.c

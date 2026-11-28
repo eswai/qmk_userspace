@@ -40,7 +40,6 @@ void naginata_hid_receive(uint8_t *, uint8_t);
 void switchOS(uint8_t);
 void ng_set_unicode_mode(uint8_t);
 void ng_show_os(void);
-void tategaki_toggle(void);
 
 // なぜKC_キーコードを使わず、NG_キーコードを定義するのか
 // 1. 英字レイアウトがQWERTYでない場合でもOK
@@ -86,7 +85,6 @@ typedef enum naginata_keycodes {
   NGSW_MAC,
   NGSW_LNX,
   NG_SHOS,
-  NG_TAYO,
   NG_HIDS,
 
   NG_SAFE_RANGE,
@@ -94,10 +92,9 @@ typedef enum naginata_keycodes {
 
 // EEPROMに保存する設定
 typedef union {
-  uint32_t raw;
+  uint32_t raw; // EEPROM読み書き用の生32bit値
   struct {
-    uint8_t os;
-    bool tategaki :1;
+    uint8_t os;           // 対象OS (NG_WIN / NG_MAC / NG_LINUX)
     bool hid_sync_off :1; // 0: raw HID連動オン(既定), 1: オフ
   };
 } user_config_t;

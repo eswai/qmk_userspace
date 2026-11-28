@@ -15,26 +15,34 @@
  */
 
 #include QMK_KEYBOARD_H
-#include "nglist.h"
-#include "nglistarray.h"
 #include "naginata.h"
 
 #include <string.h>
 
-// 修正: naginata.hはextern宣言のみになったので、実体はここで定義する
+// naginata.hはextern宣言のみなので、実体はここで定義する
 user_config_t naginata_config;
+
+#define NG_MAX_KEYS 3
+
+// 1打鍵(同時押しチャンク)を構成するキー列。
+// 薙刀式の最大同時押しは3キー。新しいチャンクを開始する時点で手前の
+// pendingを即確定出力するため、未確定チャンクは常に最大1個しか保持しない。
+typedef struct {
+  uint16_t keys[NG_MAX_KEYS]; // 押下順に格納されたキーコード列
+  uint8_t  count;             // 現在のキー数(0..NG_MAX_KEYS)
+} NGChord;
 
 static bool is_naginata = false; // 薙刀式がオンかオフか
 static uint8_t naginata_layer = 0; // NG_*を配置しているレイヤー番号
 static uint16_t ngon_keys[2]; // 薙刀式をオンにするキー(通常HJ)
 static uint16_t ngoff_keys[2]; // 薙刀式をオフにするキー(通常FG)
-static NGListArray nginput;
+static NGChord pending; // 未確定の同時押しチャンク(常に最大1個)
 static uint32_t pressed_keys; // 押しているキーのビットをたてる
 static int8_t n_pressed_keys; // 押しているキーの数
 static uint16_t last_press_time; // 最後に押した文字キーの押下時刻
 static uint16_t last_pressed_kc; // 最後に押した文字キーのキーコード
 static bool defer_flush; // 候補1件の確定出力をNG_MIN_OVERLAP_MS経過まで保留中
-static bool last_was_renzoku; // 末尾要素が連続シフトで結合されたものか
+static bool last_was_renzoku; // pendingが連続シフトで結合されたものか
 
 // 31キーを32bitの各ビットに割り当てる
 #define B_Q    (1UL<<0)
@@ -75,383 +83,377 @@ static bool last_was_renzoku; // 末尾要素が連続シフトで結合され�
 
 #define B_SHFT (1UL<<30)
 
-// キーコードとキービットの対応
-// メモリ削減のため配列はNG_Qを0にしている
-const uint32_t ng_key[] = {
-  [NG_Q    - NG_Q]  = B_Q,
-  [NG_W    - NG_Q]  = B_W,
-  [NG_E    - NG_Q]  = B_E,
-  [NG_R    - NG_Q]  = B_R,
-  [NG_T    - NG_Q]  = B_T,
+// キーコード(NG_Q..NG_SHFT2)をビットマスクに変換する。
+// NG_Q..NG_SLSH(0..29)は1UL<<idx、NG_SHFT/NG_SHFT2(30..31)はどちらもB_SHFT。
+// (NG_SHFT2単押しのEnter扱いのみng_type()で個別判定する)
+static inline uint32_t ng_keybit(uint16_t kc) {
+  uint8_t idx = (uint8_t)(kc - NG_Q); // NG_Qを0としたキー番号(0..31)
+  return (idx >= 30) ? B_SHFT : (1UL << idx);
+}
 
-  [NG_Y    - NG_Q]  = B_Y,
-  [NG_U    - NG_Q]  = B_U,
-  [NG_I    - NG_Q]  = B_I,
-  [NG_O    - NG_Q]  = B_O,
-  [NG_P    - NG_Q]  = B_P,
+static inline bool chord_contains(const NGChord *c, uint16_t kc) {
+  for (uint8_t i = 0; i < c->count; i++) {
+    if (c->keys[i] == kc) return true;
+  }
+  return false;
+}
 
-  [NG_A    - NG_Q]  = B_A,
-  [NG_S    - NG_Q]  = B_S,
-  [NG_D    - NG_Q]  = B_D,
-  [NG_F    - NG_Q]  = B_F,
-  [NG_G    - NG_Q]  = B_G,
+static inline uint32_t chord_bits(const NGChord *c) {
+  uint32_t bits = 0UL; // チャンク内キーのビット和
+  for (uint8_t i = 0; i < c->count; i++) {
+    bits |= ng_keybit(c->keys[i]);
+  }
+  return bits;
+}
 
-  [NG_H    - NG_Q]  = B_H,
-  [NG_J    - NG_Q]  = B_J,
-  [NG_K    - NG_Q]  = B_K,
-  [NG_L    - NG_Q]  = B_L,
-  [NG_SCLN - NG_Q]  = B_SCLN,
+// 先押しシフト種別(6種類を1バイトで表現)
+// S_NONEは押下順を問わない同時押し、それ以外は先頭に押されている必要があるシフト。
+typedef enum {
+  S_NONE = 0, // 同時押し(順不同)
+  S_SHFT,     // Spaceシフト(先押し)
+  S_DF,       // D+F 編集モード(先押し)
+  S_CV,       // C+V 編集モード(先押し)
+  S_JK,       // J+K 編集モード(先押し)
+  S_MC,       // M+, 編集モード(先押し)
+} ng_shift_t;
 
-  [NG_Z    - NG_Q]  = B_Z,
-  [NG_X    - NG_Q]  = B_X,
-  [NG_C    - NG_Q]  = B_C,
-  [NG_V    - NG_Q]  = B_V,
-  [NG_B    - NG_Q]  = B_B,
-
-  [NG_N    - NG_Q]  = B_N,
-  [NG_M    - NG_Q]  = B_M,
-  [NG_COMM - NG_Q]  = B_COMM,
-  [NG_DOT  - NG_Q]  = B_DOT,
-  [NG_SLSH - NG_Q]  = B_SLSH,
-
-  [NG_SHFT - NG_Q]  = B_SHFT,
-  [NG_SHFT2 - NG_Q] = B_SHFT,
+// 各シフト種別に対応するキービット集合
+static const uint32_t shift_masks[] = {
+  [S_NONE] = 0UL,
+  [S_SHFT] = B_SHFT,
+  [S_DF]   = B_D | B_F,
+  [S_CV]   = B_C | B_V,
+  [S_JK]   = B_J | B_K,
+  [S_MC]   = B_M | B_COMM,
 };
 
-// カナ変換テーブル
+// 各シフト種別で先頭から何キーをシフト部(prefix)として扱うか
+static const uint8_t shift_lens[] = {
+  [S_NONE] = 0,
+  [S_SHFT] = 1,
+  [S_DF]   = 2,
+  [S_CV]   = 2,
+  [S_JK]   = 2,
+  [S_MC]   = 2,
+};
+
+// 辞書アクション種別
+typedef enum {
+  ACT_KANA = 0,    // kana文字列をsend_stringで送出
+  ACT_UC,          // kana文字列(UTF-8)をUnicode送出
+  ACT_NG_ON,       // 薙刀式オン
+  ACT_NG_OFF,      // 薙刀式オフ
+  ACT_LEFT,        // ←
+  ACT_RIGHT,       // →
+  ACT_UP,          // ↑
+  ACT_DOWN,        // ↓
+  ACT_S_LEFT,      // +{←}
+  ACT_S_RIGHT,     // +{→}
+  ACT_S_UP,        // +{↑}
+  ACT_S_DOWN,      // +{↓}
+  ACT_S_LEFT7,     // +{← 7}
+  ACT_S_RIGHT7,    // +{→ 7}
+  ACT_S_UP7,       // +{↑ 7}
+  ACT_S_DOWN7,     // +{↓ 7}
+  ACT_HOME,        // Home
+  ACT_END,         // End
+  ACT_S_HOME,      // +{Home}
+  ACT_S_END,       // +{End}
+  ACT_SELECT_LINE, // {End}+{Home}
+  ACT_DEL_TO_END,  // +{End}{BS}
+  ACT_ENT_END,     // {Enter}{End}
+  ACT_S_ESC3,      // +{Esc 3}
+  ACT_CUT,         // ^x / ⌘x
+  ACT_COPY,        // ^c / ⌘c
+  ACT_PASTE,       // ^v / ⌘v
+  ACT_UNDO,        // ^z / ⌘z
+  ACT_REDO,        // ^y / ⇧⌘z
+  ACT_SAVE,        // ^s / ⌘s
+  ACT_KATAKANA,    // ^i / ^k
+  ACT_HIRAGANA,    // ^u / ^j
+  ACT_SAIHENKAN,   // 再変換
+  ACT_EOF,         // ^{End} / ⌘↓
+  ACT_ELLIPSIS,    // ……
+  ACT_DASH,        // ――
+  ACT_MCW,         // 　　　×　　　×　　　×{改行}
+  ACT_MCE,         // {Home}{→}{End}{Del 2}{←}
+  ACT_MCR,         // {Home}{改行}{Space 1}{←}
+  ACT_MCD,         // {Home}{→}{End}{Del 4}{←}
+  ACT_MCF,         // {Home}{改行}{Space 3}{←}
+  ACT_MCG,         // {Space 3}
+  ACT_MCC,         // 」{改行}
+  ACT_MCV,         // 」{改行}「
+  ACT_MCB,         // 」{改行}{Space}
+} ng_action_t;
+
+// カナ・編集変換テーブル (12バイト固定、パディングなし)
+// - ACT_KANA: kanaにローマ字文字列(最大5文字+NUL)を格納
+// - ACT_UC:   kanaに1文字全角記号のUTF-8(3バイト+NUL)を直接格納
+// - その他:   ng_exec_action()のswitchで編集・カーソル操作を実行
 typedef struct {
-  uint32_t shift;
-  uint32_t douji;
-  char kana[6];
-  void (*func)(void);
+  uint32_t douji;   // 順不同の同時押しキービット集合
+  uint8_t  shift;   // 先押しシフト種別(ng_shift_t)
+  uint8_t  action;  // 実行アクション種別(ng_action_t)
+  char     kana[6]; // ローマ字または1文字UTF-8記号(NUL終端)
 } naginata_kanamap;
 
+#define NG_KANA(s, d, k) { .douji = (d), .shift = (s), .action = ACT_KANA, .kana = (k) }
+#define NG_UC(s, d, u)   { .douji = (d), .shift = (s), .action = ACT_UC,   .kana = (u) }
+#define NG_ACT(s, d, a)  { .douji = (d), .shift = (s), .action = (a),      .kana = ""  }
+
 // 内部関数の前方宣言
-static void ng_type(NGList *);
 static void naginata_clear(void);
-static int number_of_matches(NGList *);
-static int number_of_candidates(NGList *);
+static void ng_type(const NGChord *);
+static int count_kana_entries(const NGChord *, bool);
+static void ng_send_unicode_string(const char *);
 static void ng_send_unicode_string_P(const char *);
-static bool process_modifier(uint16_t, keyrecord_t *);
-static bool enable_naginata(uint16_t, keyrecord_t *);
 
-static void nofunc(void);
-
-static void ng_cut(void);
-static void ng_copy(void);
-static void ng_paste(void);
-static void ng_up(uint8_t);
-static void ng_down(uint8_t);
-static void ng_left(uint8_t);
-static void ng_right(uint8_t);
-static void ng_home(void);
-static void ng_end(void);
-static void ng_katakana(void);
-static void ng_save(void);
-static void ng_hiragana(void);
-static void ng_redo(void);
-static void ng_undo(void);
-static void ng_saihenkan(void);
-static void ng_eof(void);
-
-static void ng_T(void);
-static void ng_Y(void);
-static void ng_ST(void);
-static void ng_SY(void);
-
-static void ngh_DFY(void);
-static void ngh_DFU(void);
-static void ngh_DFI(void);
-static void ngh_DFP(void);
-static void ngh_DFH(void);
-static void ngh_DFJ(void);
-static void ngh_DFK(void);
-static void ngh_DFL(void);
-static void ngh_DFSCLN(void);
-static void ngh_DFN(void);
-static void ngh_DFM(void);
-static void ngh_DFCOMM(void);
-static void ngh_DFDOT(void);
-static void ngh_DFSLSH(void);
-static void ngh_JKQ(void);
-static void ngh_JKW(void);
-static void ngh_JKR(void);
-static void ngh_JKT(void);
-static void ngh_JKA(void);
-static void ngh_JKS(void);
-static void ngh_JKD(void);
-static void ngh_JKF(void);
-static void ngh_JKG(void);
-static void ngh_JKZ(void);
-static void ngh_JKX(void);
-static void ngh_JKC(void);
-static void ngh_JKV(void);
-static void ngh_JKB(void);
-static void ngh_CVY(void);
-static void ngh_CVU(void);
-static void ngh_CVI(void);
-static void ngh_CVO(void);
-static void ngh_CVP(void);
-static void ngh_CVH(void);
-static void ngh_CVJ(void);
-static void ngh_CVK(void);
-static void ngh_CVL(void);
-static void ngh_CVSCLN(void);
-static void ngh_CVN(void);
-static void ngh_CVM(void);
-static void ngh_CVCOMM(void);
-static void ngh_CVDOT(void);
-static void ngh_CVSLSH(void);
-static void ngh_MCQ(void);
-static void ngh_MCW(void);
-static void ngh_MCE(void);
-static void ngh_MCR(void);
-static void ngh_MCT(void);
-static void ngh_MCA(void);
-static void ngh_MCS(void);
-static void ngh_MCD(void);
-static void ngh_MCF(void);
-static void ngh_MCG(void);
-static void ngh_MCZ(void);
-static void ngh_MCX(void);
-static void ngh_MCC(void);
-static void ngh_MCV(void);
-static void ngh_MCB(void);
-
-
-const PROGMEM naginata_kanamap ngdickana[] = {
-  {.shift = 0UL        , .douji = B_SHFT         , .kana = " "                                           , .func = nofunc },
-  {.shift = 0UL        , .douji = B_W            , .kana = "ki"                                          , .func = nofunc }, // き
-  {.shift = 0UL        , .douji = B_E            , .kana = "te"                                          , .func = nofunc }, // て
-  {.shift = 0UL        , .douji = B_R            , .kana = "si"                                          , .func = nofunc }, // し
-  {.shift = 0UL        , .douji = B_T            , .kana = ""                                            , .func = ng_T }, // {←}
-  {.shift = 0UL        , .douji = B_Y            , .kana = ""                                            , .func = ng_Y }, // {→}
-  {.shift = 0UL        , .douji = B_U            , .kana = SS_TAP(X_BACKSPACE)                           , .func = nofunc }, // {BS}
-  {.shift = 0UL        , .douji = B_I            , .kana = "ru"                                          , .func = nofunc }, // る
-  {.shift = 0UL        , .douji = B_O            , .kana = "su"                                          , .func = nofunc }, // す
-  {.shift = 0UL        , .douji = B_P            , .kana = "he"                                          , .func = nofunc }, // へ
-  {.shift = 0UL        , .douji = B_A            , .kana = "ro"                                          , .func = nofunc }, // ろ
-  {.shift = 0UL        , .douji = B_S            , .kana = "ke"                                          , .func = nofunc }, // け
-  {.shift = 0UL        , .douji = B_D            , .kana = "to"                                          , .func = nofunc }, // と
-  {.shift = 0UL        , .douji = B_F            , .kana = "ka"                                          , .func = nofunc }, // か
-  {.shift = 0UL        , .douji = B_G            , .kana = "xtu"                                         , .func = nofunc }, // っ
-  {.shift = 0UL        , .douji = B_H            , .kana = "ku"                                          , .func = nofunc }, // く
-  {.shift = 0UL        , .douji = B_J            , .kana = "a"                                           , .func = nofunc }, // あ
-  {.shift = 0UL        , .douji = B_K            , .kana = "i"                                           , .func = nofunc }, // い
-  {.shift = 0UL        , .douji = B_L            , .kana = "u"                                           , .func = nofunc }, // う
-  {.shift = 0UL        , .douji = B_SCLN         , .kana = "-"                                           , .func = nofunc }, // ー
-  {.shift = 0UL        , .douji = B_Z            , .kana = "ho"                                          , .func = nofunc }, // ほ
-  {.shift = 0UL        , .douji = B_X            , .kana = "hi"                                          , .func = nofunc }, // ひ
-  {.shift = 0UL        , .douji = B_C            , .kana = "ha"                                          , .func = nofunc }, // は
-  {.shift = 0UL        , .douji = B_V            , .kana = "ko"                                          , .func = nofunc }, // こ
-  {.shift = 0UL        , .douji = B_B            , .kana = "so"                                          , .func = nofunc }, // そ
-  {.shift = 0UL        , .douji = B_N            , .kana = "ta"                                          , .func = nofunc }, // た
-  {.shift = 0UL        , .douji = B_M            , .kana = "na"                                          , .func = nofunc }, // な
-  {.shift = 0UL        , .douji = B_COMM         , .kana = "nn"                                          , .func = nofunc }, // ん
-  {.shift = 0UL        , .douji = B_DOT          , .kana = "ra"                                          , .func = nofunc }, // ら
-  {.shift = 0UL        , .douji = B_SLSH         , .kana = "re"                                          , .func = nofunc }, // れ
-  {.shift = B_SHFT     , .douji = B_W            , .kana = "ne"                                          , .func = nofunc }, // ね
-  {.shift = B_SHFT     , .douji = B_E            , .kana = "ri"                                          , .func = nofunc }, // り
-  {.shift = B_SHFT     , .douji = B_R            , .kana = "me"                                          , .func = nofunc }, // め
-  {.shift = B_SHFT     , .douji = B_T            , .kana = ""                                            , .func = ng_ST }, // +{←}
-  {.shift = B_SHFT     , .douji = B_Y            , .kana = ""                                            , .func = ng_SY }, // +{→}
-  {.shift = B_SHFT     , .douji = B_U            , .kana = "sa"                                          , .func = nofunc }, // さ
-  {.shift = B_SHFT     , .douji = B_I            , .kana = "yo"                                          , .func = nofunc }, // よ
-  {.shift = B_SHFT     , .douji = B_O            , .kana = "e"                                           , .func = nofunc }, // え
-  {.shift = B_SHFT     , .douji = B_P            , .kana = "yu"                                          , .func = nofunc }, // ゆ
-  {.shift = B_SHFT     , .douji = B_A            , .kana = "se"                                          , .func = nofunc }, // せ
-  {.shift = B_SHFT     , .douji = B_S            , .kana = "mi"                                          , .func = nofunc }, // み
-  {.shift = B_SHFT     , .douji = B_D            , .kana = "ni"                                          , .func = nofunc }, // に
-  {.shift = B_SHFT     , .douji = B_F            , .kana = "ma"                                          , .func = nofunc }, // ま
-  {.shift = B_SHFT     , .douji = B_G            , .kana = "ti"                                          , .func = nofunc }, // ち
-  {.shift = B_SHFT     , .douji = B_H            , .kana = "ya"                                          , .func = nofunc }, // や
-  {.shift = B_SHFT     , .douji = B_J            , .kana = "no"                                          , .func = nofunc }, // の
-  {.shift = B_SHFT     , .douji = B_K            , .kana = "mo"                                          , .func = nofunc }, // も
-  {.shift = B_SHFT     , .douji = B_L            , .kana = "tu"                                          , .func = nofunc }, // つ
-  {.shift = B_SHFT     , .douji = B_SCLN         , .kana = "hu"                                          , .func = nofunc }, // ふ
-  {.shift = B_SHFT     , .douji = B_Z            , .kana = "ho"                                          , .func = nofunc }, // ほ
-  {.shift = B_SHFT     , .douji = B_X            , .kana = "hi"                                          , .func = nofunc }, // ひ
-  {.shift = B_SHFT     , .douji = B_C            , .kana = "wo"                                          , .func = nofunc }, // を
-  {.shift = B_SHFT     , .douji = B_V            , .kana = ","SS_TAP(X_ENTER)                            , .func = nofunc }, // 、{Enter}
-  {.shift = B_SHFT     , .douji = B_B            , .kana = "nu"                                          , .func = nofunc }, // ぬ
-  {.shift = B_SHFT     , .douji = B_N            , .kana = "o"                                           , .func = nofunc }, // お
-  {.shift = B_SHFT     , .douji = B_M            , .kana = "."SS_TAP(X_ENTER)                            , .func = nofunc }, // 。{Enter}
-  {.shift = B_SHFT     , .douji = B_COMM         , .kana = "mu"                                          , .func = nofunc }, // む
-  {.shift = B_SHFT     , .douji = B_DOT          , .kana = "wa"                                          , .func = nofunc }, // わ
-  {.shift = B_SHFT     , .douji = B_SLSH         , .kana = "re"                                          , .func = nofunc }, // れ
-  {.shift = 0UL        , .douji = B_F|B_U        , .kana = "za"                                          , .func = nofunc }, // ざ
-  {.shift = 0UL        , .douji = B_F|B_O        , .kana = "zu"                                          , .func = nofunc }, // ず
-  {.shift = 0UL        , .douji = B_F|B_P        , .kana = "be"                                          , .func = nofunc }, // べ
-  {.shift = 0UL        , .douji = B_F|B_H        , .kana = "gu"                                          , .func = nofunc }, // ぐ
-  {.shift = 0UL        , .douji = B_F|B_L        , .kana = "du"                                          , .func = nofunc }, // づ
-  {.shift = 0UL        , .douji = B_F|B_SCLN     , .kana = "bu"                                          , .func = nofunc }, // ぶ
-  {.shift = 0UL        , .douji = B_F|B_N        , .kana = "da"                                          , .func = nofunc }, // だ
-  {.shift = 0UL        , .douji = B_J|B_W        , .kana = "gi"                                          , .func = nofunc }, // ぎ
-  {.shift = 0UL        , .douji = B_J|B_E        , .kana = "de"                                          , .func = nofunc }, // で
-  {.shift = 0UL        , .douji = B_J|B_R        , .kana = "zi"                                          , .func = nofunc }, // じ
-  {.shift = 0UL        , .douji = B_J|B_A        , .kana = "ze"                                          , .func = nofunc }, // ぜ
-  {.shift = 0UL        , .douji = B_J|B_S        , .kana = "ge"                                          , .func = nofunc }, // げ
-  {.shift = 0UL        , .douji = B_J|B_D        , .kana = "do"                                          , .func = nofunc }, // ど
-  {.shift = 0UL        , .douji = B_J|B_F        , .kana = "ga"                                          , .func = nofunc }, // が
-  {.shift = 0UL        , .douji = B_J|B_G        , .kana = "di"                                          , .func = nofunc }, // ぢ
-  {.shift = 0UL        , .douji = B_J|B_Z        , .kana = "bo"                                          , .func = nofunc }, // ぼ
-  {.shift = 0UL        , .douji = B_J|B_X        , .kana = "bi"                                          , .func = nofunc }, // び
-  {.shift = 0UL        , .douji = B_J|B_C        , .kana = "ba"                                          , .func = nofunc }, // ば
-  {.shift = 0UL        , .douji = B_J|B_V        , .kana = "go"                                          , .func = nofunc }, // ご
-  {.shift = 0UL        , .douji = B_J|B_B        , .kana = "zo"                                          , .func = nofunc }, // ぞ
-  {.shift = 0UL        , .douji = B_V|B_P        , .kana = "pe"                                          , .func = nofunc }, // ぺ
-  {.shift = 0UL        , .douji = B_V|B_SCLN     , .kana = "pu"                                          , .func = nofunc }, // ぷ
-  {.shift = 0UL        , .douji = B_M|B_Z        , .kana = "po"                                          , .func = nofunc }, // ぽ
-  {.shift = 0UL        , .douji = B_M|B_X        , .kana = "pi"                                          , .func = nofunc }, // ぴ
-  {.shift = 0UL        , .douji = B_M|B_C        , .kana = "pa"                                          , .func = nofunc }, // ぱ
-  {.shift = 0UL        , .douji = B_Q|B_I        , .kana = "xyo"                                         , .func = nofunc }, // ょ
-  {.shift = 0UL        , .douji = B_Q|B_O        , .kana = "xe"                                          , .func = nofunc }, // ぇ
-  {.shift = 0UL        , .douji = B_Q|B_P        , .kana = "xyu"                                         , .func = nofunc }, // ゅ
-  {.shift = 0UL        , .douji = B_Q|B_S        , .kana = "xke"                                         , .func = nofunc }, // ヶ
-  {.shift = 0UL        , .douji = B_Q|B_F        , .kana = "xka"                                         , .func = nofunc }, // ヵ
-  {.shift = 0UL        , .douji = B_Q|B_H        , .kana = "xya"                                         , .func = nofunc }, // ゃ
-  {.shift = 0UL        , .douji = B_Q|B_J        , .kana = "xa"                                          , .func = nofunc }, // ぁ
-  {.shift = 0UL        , .douji = B_Q|B_K        , .kana = "xi"                                          , .func = nofunc }, // ぃ
-  {.shift = 0UL        , .douji = B_Q|B_L        , .kana = "xu"                                          , .func = nofunc }, // ぅ
-  {.shift = 0UL        , .douji = B_Q|B_N        , .kana = "xo"                                          , .func = nofunc }, // ぉ
-  {.shift = 0UL        , .douji = B_Q|B_DOT      , .kana = "xwa"                                         , .func = nofunc }, // ゎ
-  {.shift = 0UL        , .douji = B_H|B_W        , .kana = "kya"                                         , .func = nofunc }, // きゃ
-  {.shift = 0UL        , .douji = B_H|B_E        , .kana = "rya"                                         , .func = nofunc }, // りゃ
-  {.shift = 0UL        , .douji = B_H|B_R        , .kana = "sya"                                         , .func = nofunc }, // しゃ
-  {.shift = 0UL        , .douji = B_H|B_S        , .kana = "mya"                                         , .func = nofunc }, // みゃ
-  {.shift = 0UL        , .douji = B_H|B_D        , .kana = "nya"                                         , .func = nofunc }, // にゃ
-  {.shift = 0UL        , .douji = B_H|B_G        , .kana = "tya"                                         , .func = nofunc }, // ちゃ
-  {.shift = 0UL        , .douji = B_H|B_X        , .kana = "hya"                                         , .func = nofunc }, // ひゃ
-  {.shift = 0UL        , .douji = B_P|B_W        , .kana = "kyu"                                         , .func = nofunc }, // きゅ
-  {.shift = 0UL        , .douji = B_P|B_E        , .kana = "ryu"                                         , .func = nofunc }, // りゅ
-  {.shift = 0UL        , .douji = B_P|B_R        , .kana = "syu"                                         , .func = nofunc }, // しゅ
-  {.shift = 0UL        , .douji = B_P|B_S        , .kana = "myu"                                         , .func = nofunc }, // みゅ
-  {.shift = 0UL        , .douji = B_P|B_D        , .kana = "nyu"                                         , .func = nofunc }, // にゅ
-  {.shift = 0UL        , .douji = B_P|B_G        , .kana = "tyu"                                         , .func = nofunc }, // ちゅ
-  {.shift = 0UL        , .douji = B_P|B_X        , .kana = "hyu"                                         , .func = nofunc }, // ひゅ
-  {.shift = 0UL        , .douji = B_I|B_W        , .kana = "kyo"                                         , .func = nofunc }, // きょ
-  {.shift = 0UL        , .douji = B_I|B_E        , .kana = "ryo"                                         , .func = nofunc }, // りょ
-  {.shift = 0UL        , .douji = B_I|B_R        , .kana = "syo"                                         , .func = nofunc }, // しょ
-  {.shift = 0UL        , .douji = B_I|B_S        , .kana = "myo"                                         , .func = nofunc }, // みょ
-  {.shift = 0UL        , .douji = B_I|B_D        , .kana = "nyo"                                         , .func = nofunc }, // にょ
-  {.shift = 0UL        , .douji = B_I|B_G        , .kana = "tyo"                                         , .func = nofunc }, // ちょ
-  {.shift = 0UL        , .douji = B_I|B_X        , .kana = "hyo"                                         , .func = nofunc }, // ひょ
-  {.shift = 0UL        , .douji = B_J|B_H|B_W    , .kana = "gya"                                         , .func = nofunc }, // ぎゃ
-  {.shift = 0UL        , .douji = B_J|B_H|B_R    , .kana = "zya"                                         , .func = nofunc }, // じゃ
-  {.shift = 0UL        , .douji = B_J|B_H|B_G    , .kana = "dya"                                         , .func = nofunc }, // ぢゃ
-  {.shift = 0UL        , .douji = B_J|B_H|B_X    , .kana = "bya"                                         , .func = nofunc }, // びゃ
-  {.shift = 0UL        , .douji = B_J|B_P|B_W    , .kana = "gyu"                                         , .func = nofunc }, // ぎゅ
-  {.shift = 0UL        , .douji = B_J|B_P|B_R    , .kana = "zyu"                                         , .func = nofunc }, // じゅ
-  {.shift = 0UL        , .douji = B_J|B_P|B_G    , .kana = "dyu"                                         , .func = nofunc }, // ぢゅ
-  {.shift = 0UL        , .douji = B_J|B_P|B_X    , .kana = "byu"                                         , .func = nofunc }, // びゅ
-  {.shift = 0UL        , .douji = B_J|B_I|B_W    , .kana = "gyo"                                         , .func = nofunc }, // ぎょ
-  {.shift = 0UL        , .douji = B_J|B_I|B_R    , .kana = "zyo"                                         , .func = nofunc }, // じょ
-  {.shift = 0UL        , .douji = B_J|B_I|B_G    , .kana = "dyo"                                         , .func = nofunc }, // ぢょ
-  {.shift = 0UL        , .douji = B_J|B_I|B_X    , .kana = "byo"                                         , .func = nofunc }, // びょ
-  {.shift = 0UL        , .douji = B_M|B_X|B_I    , .kana = "pyo"                                         , .func = nofunc }, // ぴょ
-  {.shift = 0UL        , .douji = B_M|B_X|B_P    , .kana = "pyu"                                         , .func = nofunc }, // ぴゅ
-  {.shift = 0UL        , .douji = B_M|B_X|B_H    , .kana = "pya"                                         , .func = nofunc }, // ぴゃ
-  {.shift = 0UL        , .douji = B_M|B_E|B_P    , .kana = "texyu"                                       , .func = nofunc }, // てゅ
-  {.shift = 0UL        , .douji = B_M|B_E|B_K    , .kana = "thi"                                         , .func = nofunc }, // てぃ
-  {.shift = 0UL        , .douji = B_J|B_E|B_P    , .kana = "dhu"                                         , .func = nofunc }, // でゅ
-  {.shift = 0UL        , .douji = B_J|B_E|B_K    , .kana = "dhi"                                         , .func = nofunc }, // でぃ
-  {.shift = 0UL        , .douji = B_M|B_D|B_L    , .kana = "toxu"                                        , .func = nofunc }, // とぅ
-  {.shift = 0UL        , .douji = B_J|B_D|B_L    , .kana = "doxu"                                        , .func = nofunc }, // どぅ
-  {.shift = 0UL        , .douji = B_M|B_R|B_O    , .kana = "sye"                                         , .func = nofunc }, // しぇ
-  {.shift = 0UL        , .douji = B_M|B_G|B_O    , .kana = "tye"                                         , .func = nofunc }, // ちぇ
-  {.shift = 0UL        , .douji = B_J|B_R|B_O    , .kana = "zye"                                         , .func = nofunc }, // じぇ
-  {.shift = 0UL        , .douji = B_J|B_G|B_O    , .kana = "dye"                                         , .func = nofunc }, // ぢぇ
-  {.shift = 0UL        , .douji = B_V|B_SCLN|B_O , .kana = "fe"                                          , .func = nofunc }, // ふぇ
-  {.shift = 0UL        , .douji = B_V|B_SCLN|B_P , .kana = "fyu"                                         , .func = nofunc }, // ふゅ
-  {.shift = 0UL        , .douji = B_V|B_SCLN|B_J , .kana = "fa"                                          , .func = nofunc }, // ふぁ
-  {.shift = 0UL        , .douji = B_V|B_SCLN|B_K , .kana = "fi"                                          , .func = nofunc }, // ふぃ
-  {.shift = 0UL        , .douji = B_V|B_SCLN|B_N , .kana = "fo"                                          , .func = nofunc }, // ふぉ
-  {.shift = 0UL        , .douji = B_F|B_L|B_O    , .kana = "ve"                                          , .func = nofunc }, // ヴぇ
-  {.shift = 0UL        , .douji = B_F|B_L|B_P    , .kana = "vuxyu"                                       , .func = nofunc }, // ヴゅ
-  {.shift = 0UL        , .douji = B_F|B_L|B_J    , .kana = "va"                                          , .func = nofunc }, // ヴぁ
-  {.shift = 0UL        , .douji = B_F|B_L|B_K    , .kana = "vi"                                          , .func = nofunc }, // ヴぃ
-  {.shift = 0UL        , .douji = B_F|B_L|B_SCLN , .kana = "vu"                                          , .func = nofunc }, // ヴ
-  {.shift = 0UL        , .douji = B_F|B_L|B_N    , .kana = "vo"                                          , .func = nofunc }, // ヴぉ
-  {.shift = 0UL        , .douji = B_V|B_L|B_O    , .kana = "we"                                          , .func = nofunc }, // うぇ
-  {.shift = 0UL        , .douji = B_V|B_L|B_K    , .kana = "wi"                                          , .func = nofunc }, // うぃ
-  {.shift = 0UL        , .douji = B_V|B_L|B_N    , .kana = "uxo"                                         , .func = nofunc }, // うぉ
-  {.shift = 0UL        , .douji = B_V|B_K|B_O    , .kana = "ixe"                                         , .func = nofunc }, // いぇ
-  {.shift = 0UL        , .douji = B_V|B_L|B_J    , .kana = "tsa"                                         , .func = nofunc }, // つぁ
-  {.shift = 0UL        , .douji = B_V|B_H|B_O    , .kana = "kuxe"                                        , .func = nofunc }, // くぇ
-  {.shift = 0UL        , .douji = B_V|B_H|B_J    , .kana = "kuxa"                                        , .func = nofunc }, // くぁ
-  {.shift = 0UL        , .douji = B_V|B_H|B_K    , .kana = "kuxi"                                        , .func = nofunc }, // くぃ
-  {.shift = 0UL        , .douji = B_V|B_H|B_N    , .kana = "kuxo"                                        , .func = nofunc }, // くぉ
-  {.shift = 0UL        , .douji = B_V|B_H|B_DOT  , .kana = "kuxwa"                                       , .func = nofunc }, // くゎ
-  {.shift = 0UL        , .douji = B_F|B_H|B_O    , .kana = "guxe"                                        , .func = nofunc }, // ぐぇ
-  {.shift = 0UL        , .douji = B_F|B_H|B_J    , .kana = "guxa"                                        , .func = nofunc }, // ぐぁ
-  {.shift = 0UL        , .douji = B_F|B_H|B_K    , .kana = "guxi"                                        , .func = nofunc }, // ぐぃ
-  {.shift = 0UL        , .douji = B_F|B_H|B_N    , .kana = "guxo"                                        , .func = nofunc }, // ぐぉ
-  {.shift = 0UL        , .douji = B_F|B_H|B_DOT  , .kana = "guxwa"                                       , .func = nofunc }, // ぐゎ
-  {.shift = 0UL        , .douji = B_H|B_J        , .kana = ""                                            , .func = naginata_on }, // {vkF2}
-  {.shift = B_SHFT     , .douji = B_H|B_J        , .kana = ""                                            , .func = naginata_on }, // {vkF2}
-  {.shift = 0UL        , .douji = B_G|B_F        , .kana = ""                                            , .func = naginata_off }, // {vk1D}
-  {.shift = B_SHFT     , .douji = B_G|B_F        , .kana = ""                                            , .func = naginata_off }, // {vk1D}
-  {.shift = 0UL        , .douji = B_V|B_M        , .kana = SS_TAP(X_ENTER)                               , .func = nofunc }, // {Enter}
-  {.shift = B_SHFT     , .douji = B_V|B_M        , .kana = SS_TAP(X_ENTER)                               , .func = nofunc }, // {Enter}
-  {.shift = B_D|B_F    , .douji = B_Y            , .kana = ""                                            , .func = ngh_DFY }, // {Home}
-  {.shift = B_D|B_F    , .douji = B_U            , .kana = ""                                            , .func = ngh_DFU }, // +{End}{BS}
-  {.shift = B_D|B_F    , .douji = B_I            , .kana = ""                                            , .func = ngh_DFI }, // {vk1Csc079}
-  {.shift = B_D|B_F    , .douji = B_O            , .kana = SS_TAP(X_DELETE)                              , .func = nofunc }, // {Del}
-  {.shift = B_D|B_F    , .douji = B_P            , .kana = ""                                            , .func = ngh_DFP }, // +{Esc 3}
-  {.shift = B_D|B_F    , .douji = B_H            , .kana = ""                                            , .func = ngh_DFH }, // {Enter}{End}
-  {.shift = B_D|B_F    , .douji = B_J            , .kana = ""                                            , .func = ngh_DFJ }, // {↑}
-  {.shift = B_D|B_F    , .douji = B_K            , .kana = ""                                            , .func = ngh_DFK }, // +{↑}
-  {.shift = B_D|B_F    , .douji = B_L            , .kana = ""                                            , .func = ngh_DFL }, // +{↑ 7}
-  {.shift = B_D|B_F    , .douji = B_SCLN         , .kana = ""                                            , .func = ngh_DFSCLN }, // ^i
-  {.shift = B_D|B_F    , .douji = B_N            , .kana = ""                                            , .func = ngh_DFN }, // {End}
-  {.shift = B_D|B_F    , .douji = B_M            , .kana = ""                                            , .func = ngh_DFM }, // {↓}
-  {.shift = B_D|B_F    , .douji = B_COMM         , .kana = ""                                            , .func = ngh_DFCOMM }, // +{↓}
-  {.shift = B_D|B_F    , .douji = B_DOT          , .kana = ""                                            , .func = ngh_DFDOT }, // +{↓ 7}
-  {.shift = B_D|B_F    , .douji = B_SLSH         , .kana = ""                                            , .func = ngh_DFSLSH }, // ^u
-  {.shift = B_J|B_K    , .douji = B_Q            , .kana = ""                                            , .func = ngh_JKQ }, // ^{End}
-  {.shift = B_J|B_K    , .douji = B_W            , .kana = ""                                            , .func = ngh_JKW }, // ／{改行}
-  {.shift = B_J|B_K    , .douji = B_R            , .kana = ""                                            , .func = ngh_JKR }, // ^s
-  {.shift = B_J|B_K    , .douji = B_T            , .kana = ""                                            , .func = ngh_JKT }, // ・
-  {.shift = B_J|B_K    , .douji = B_A            , .kana = ""                                            , .func = ngh_JKA }, // ……{改行}
-  {.shift = B_J|B_K    , .douji = B_S            , .kana = ""                                            , .func = ngh_JKS }, // 『{改行}
-  {.shift = B_J|B_K    , .douji = B_D            , .kana = ""                                            , .func = ngh_JKD }, // ？{改行}
-  {.shift = B_J|B_K    , .douji = B_F            , .kana = ""                                            , .func = ngh_JKF }, // 「{改行}
-  {.shift = B_J|B_K    , .douji = B_G            , .kana = ""                                            , .func = ngh_JKG }, // ({改行}
-  {.shift = B_J|B_K    , .douji = B_Z            , .kana = ""                                            , .func = ngh_JKZ }, // ――{改行}
-  {.shift = B_J|B_K    , .douji = B_X            , .kana = ""                                            , .func = ngh_JKX }, // 』{改行}
-  {.shift = B_J|B_K    , .douji = B_C            , .kana = ""                                            , .func = ngh_JKC }, // ！{改行}
-  {.shift = B_J|B_K    , .douji = B_V            , .kana = ""                                            , .func = ngh_JKV }, // 」{改行}
-  {.shift = B_J|B_K    , .douji = B_B            , .kana = ""                                            , .func = ngh_JKB }, // ){改行}
-  {.shift = B_C|B_V    , .douji = B_Y            , .kana = ""                                            , .func = ngh_CVY }, // +{Home}
-  {.shift = B_C|B_V    , .douji = B_U            , .kana = ""                                            , .func = ngh_CVU }, // ^x
-  {.shift = B_C|B_V    , .douji = B_I            , .kana = ""                                            , .func = ngh_CVI }, // {vk1Csc079}
-  {.shift = B_C|B_V    , .douji = B_O            , .kana = ""                                            , .func = ngh_CVO }, // ^v
-  {.shift = B_C|B_V    , .douji = B_P            , .kana = ""                                            , .func = ngh_CVP }, // ^z
-  {.shift = B_C|B_V    , .douji = B_H            , .kana = ""                                            , .func = ngh_CVH }, // ^c
-  {.shift = B_C|B_V    , .douji = B_J            , .kana = ""                                            , .func = ngh_CVJ }, // {←}
-  {.shift = B_C|B_V    , .douji = B_K            , .kana = ""                                            , .func = ngh_CVK }, // {→}
-  {.shift = B_C|B_V    , .douji = B_L            , .kana = ""                                            , .func = ngh_CVL }, // +{← 7}
-  {.shift = B_C|B_V    , .douji = B_SCLN         , .kana = ""                                            , .func = ngh_CVSCLN }, // +{→ 7}
-  {.shift = B_C|B_V    , .douji = B_N            , .kana = ""                                            , .func = ngh_CVN }, // +{End}
-  {.shift = B_C|B_V    , .douji = B_M            , .kana = ""                                            , .func = ngh_CVM }, // +{←}
-  {.shift = B_C|B_V    , .douji = B_COMM         , .kana = ""                                            , .func = ngh_CVCOMM }, // +{→}
-  {.shift = B_C|B_V    , .douji = B_DOT          , .kana = ""                                            , .func = ngh_CVDOT }, // {End}+{Home}
-  {.shift = B_C|B_V    , .douji = B_SLSH         , .kana = ""                                            , .func = ngh_CVSLSH }, // ^y
-  {.shift = B_M|B_COMM , .douji = B_Q            , .kana = ""                                            , .func = ngh_MCQ }, // ｜{改行}
-  {.shift = B_M|B_COMM , .douji = B_W            , .kana = ""                                            , .func = ngh_MCW }, // ×　　　×　　　×{改行 2}
-  {.shift = B_M|B_COMM , .douji = B_E            , .kana = ""                                            , .func = ngh_MCE }, // {Home}{→}{End}{Del 2}{←}
-  {.shift = B_M|B_COMM , .douji = B_R            , .kana = ""                                            , .func = ngh_MCR }, // {Home}{改行}{Space 1}{←}
-  {.shift = B_M|B_COMM , .douji = B_T            , .kana = ""                                            , .func = ngh_MCT }, // ○{改行}
-  {.shift = B_M|B_COMM , .douji = B_A            , .kana = ""                                            , .func = ngh_MCA }, // 《{改行}
-  {.shift = B_M|B_COMM , .douji = B_S            , .kana = ""                                            , .func = ngh_MCS }, // 【{改行}
-  {.shift = B_M|B_COMM , .douji = B_D            , .kana = ""                                            , .func = ngh_MCD }, // {Home}{→}{End}{Del 4}{←}
-  {.shift = B_M|B_COMM , .douji = B_F            , .kana = ""                                            , .func = ngh_MCF }, // {Home}{改行}{Space 3}{←}
-  {.shift = B_M|B_COMM , .douji = B_G            , .kana = ""                                            , .func = ngh_MCG }, // {Space 3}
-  {.shift = B_M|B_COMM , .douji = B_Z            , .kana = ""                                            , .func = ngh_MCZ }, // 》{改行}
-  {.shift = B_M|B_COMM , .douji = B_X            , .kana = ""                                            , .func = ngh_MCX }, // 】{改行}
-  {.shift = B_M|B_COMM , .douji = B_C            , .kana = ""                                            , .func = ngh_MCC }, // 」{改行}{改行}
-  {.shift = B_M|B_COMM , .douji = B_V            , .kana = ""                                            , .func = ngh_MCV }, // 」{改行}{改行}「{改行}
-  {.shift = B_M|B_COMM , .douji = B_B            , .kana = ""                                            , .func = ngh_MCB }  // 」{改行}{改行}{Space}
+static const PROGMEM naginata_kanamap ngdickana[] = {
+  // 単打
+  NG_KANA(S_NONE, B_SHFT         , " "                     ),
+  NG_KANA(S_NONE, B_W            , "ki"                    ), // き
+  NG_KANA(S_NONE, B_E            , "te"                    ), // て
+  NG_KANA(S_NONE, B_R            , "si"                    ), // し
+  NG_ACT (S_NONE, B_T            , ACT_LEFT                ), // {←}
+  NG_ACT (S_NONE, B_Y            , ACT_RIGHT               ), // {→}
+  NG_KANA(S_NONE, B_U            , SS_TAP(X_BACKSPACE)     ), // {BS}
+  NG_KANA(S_NONE, B_I            , "ru"                    ), // る
+  NG_KANA(S_NONE, B_O            , "su"                    ), // す
+  NG_KANA(S_NONE, B_P            , "he"                    ), // へ
+  NG_KANA(S_NONE, B_A            , "ro"                    ), // ろ
+  NG_KANA(S_NONE, B_S            , "ke"                    ), // け
+  NG_KANA(S_NONE, B_D            , "to"                    ), // と
+  NG_KANA(S_NONE, B_F            , "ka"                    ), // か
+  NG_KANA(S_NONE, B_G            , "xtu"                   ), // っ
+  NG_KANA(S_NONE, B_H            , "ku"                    ), // く
+  NG_KANA(S_NONE, B_J            , "a"                     ), // あ
+  NG_KANA(S_NONE, B_K            , "i"                     ), // い
+  NG_KANA(S_NONE, B_L            , "u"                     ), // う
+  NG_KANA(S_NONE, B_SCLN         , "-"                     ), // ー
+  NG_KANA(S_NONE, B_Z            , "ho"                    ), // ほ
+  NG_KANA(S_NONE, B_X            , "hi"                    ), // ひ
+  NG_KANA(S_NONE, B_C            , "ha"                    ), // は
+  NG_KANA(S_NONE, B_V            , "ko"                    ), // こ
+  NG_KANA(S_NONE, B_B            , "so"                    ), // そ
+  NG_KANA(S_NONE, B_N            , "ta"                    ), // た
+  NG_KANA(S_NONE, B_M            , "na"                    ), // な
+  NG_KANA(S_NONE, B_COMM         , "nn"                    ), // ん
+  NG_KANA(S_NONE, B_DOT          , "ra"                    ), // ら
+  NG_KANA(S_NONE, B_SLSH         , "re"                    ), // れ
+  // センターシフト
+  NG_KANA(S_SHFT, B_W            , "ne"                    ), // ね
+  NG_KANA(S_SHFT, B_E            , "ri"                    ), // り
+  NG_KANA(S_SHFT, B_R            , "me"                    ), // め
+  NG_ACT (S_SHFT, B_T            , ACT_S_LEFT              ), // +{←}
+  NG_ACT (S_SHFT, B_Y            , ACT_S_RIGHT             ), // +{→}
+  NG_KANA(S_SHFT, B_U            , "sa"                    ), // さ
+  NG_KANA(S_SHFT, B_I            , "yo"                    ), // よ
+  NG_KANA(S_SHFT, B_O            , "e"                     ), // え
+  NG_KANA(S_SHFT, B_P            , "yu"                    ), // ゆ
+  NG_KANA(S_SHFT, B_A            , "se"                    ), // せ
+  NG_KANA(S_SHFT, B_S            , "mi"                    ), // み
+  NG_KANA(S_SHFT, B_D            , "ni"                    ), // に
+  NG_KANA(S_SHFT, B_F            , "ma"                    ), // ま
+  NG_KANA(S_SHFT, B_G            , "ti"                    ), // ち
+  NG_KANA(S_SHFT, B_H            , "ya"                    ), // や
+  NG_KANA(S_SHFT, B_J            , "no"                    ), // の
+  NG_KANA(S_SHFT, B_K            , "mo"                    ), // も
+  NG_KANA(S_SHFT, B_L            , "tu"                    ), // つ
+  NG_KANA(S_SHFT, B_SCLN         , "hu"                    ), // ふ
+  NG_KANA(S_SHFT, B_Z            , "ho"                    ), // ほ
+  NG_KANA(S_SHFT, B_X            , "hi"                    ), // ひ
+  NG_KANA(S_SHFT, B_C            , "wo"                    ), // を
+  NG_KANA(S_SHFT, B_V            , ","SS_TAP(X_ENTER)      ), // 、{Enter}
+  NG_KANA(S_SHFT, B_B            , "nu"                    ), // ぬ
+  NG_KANA(S_SHFT, B_N            , "o"                     ), // お
+  NG_KANA(S_SHFT, B_M            , "."SS_TAP(X_ENTER)      ), // 。{Enter}
+  NG_KANA(S_SHFT, B_COMM         , "mu"                    ), // む
+  NG_KANA(S_SHFT, B_DOT          , "wa"                    ), // わ
+  NG_KANA(S_SHFT, B_SLSH         , "re"                    ), // れ
+  // 濁音
+  NG_KANA(S_NONE, B_F|B_U        , "za"                    ), // ざ
+  NG_KANA(S_NONE, B_F|B_O        , "zu"                    ), // ず
+  NG_KANA(S_NONE, B_F|B_P        , "be"                    ), // べ
+  NG_KANA(S_NONE, B_F|B_H        , "gu"                    ), // ぐ
+  NG_KANA(S_NONE, B_F|B_L        , "du"                    ), // づ
+  NG_KANA(S_NONE, B_F|B_SCLN     , "bu"                    ), // ぶ
+  NG_KANA(S_NONE, B_F|B_N        , "da"                    ), // だ
+  NG_KANA(S_NONE, B_J|B_W        , "gi"                    ), // ぎ
+  NG_KANA(S_NONE, B_J|B_E        , "de"                    ), // で
+  NG_KANA(S_NONE, B_J|B_R        , "zi"                    ), // じ
+  NG_KANA(S_NONE, B_J|B_A        , "ze"                    ), // ぜ
+  NG_KANA(S_NONE, B_J|B_S        , "ge"                    ), // げ
+  NG_KANA(S_NONE, B_J|B_D        , "do"                    ), // ど
+  NG_KANA(S_NONE, B_J|B_F        , "ga"                    ), // が
+  NG_KANA(S_NONE, B_J|B_G        , "di"                    ), // ぢ
+  NG_KANA(S_NONE, B_J|B_Z        , "bo"                    ), // ぼ
+  NG_KANA(S_NONE, B_J|B_X        , "bi"                    ), // び
+  NG_KANA(S_NONE, B_J|B_C        , "ba"                    ), // ば
+  NG_KANA(S_NONE, B_J|B_V        , "go"                    ), // ご
+  NG_KANA(S_NONE, B_J|B_B        , "zo"                    ), // ぞ
+  // 半濁音
+  NG_KANA(S_NONE, B_V|B_P        , "pe"                    ), // ぺ
+  NG_KANA(S_NONE, B_V|B_SCLN     , "pu"                    ), // ぷ
+  NG_KANA(S_NONE, B_M|B_Z        , "po"                    ), // ぽ
+  NG_KANA(S_NONE, B_M|B_X        , "pi"                    ), // ぴ
+  NG_KANA(S_NONE, B_M|B_C        , "pa"                    ), // ぱ
+  // 小書き
+  NG_KANA(S_NONE, B_Q|B_I        , "xyo"                   ), // ょ
+  NG_KANA(S_NONE, B_Q|B_O        , "xe"                    ), // ぇ
+  NG_KANA(S_NONE, B_Q|B_P        , "xyu"                   ), // ゅ
+  NG_KANA(S_NONE, B_Q|B_S        , "xke"                   ), // ヶ
+  NG_KANA(S_NONE, B_Q|B_F        , "xka"                   ), // ヵ
+  NG_KANA(S_NONE, B_Q|B_H        , "xya"                   ), // ゃ
+  NG_KANA(S_NONE, B_Q|B_J        , "xa"                    ), // ぁ
+  NG_KANA(S_NONE, B_Q|B_K        , "xi"                    ), // ぃ
+  NG_KANA(S_NONE, B_Q|B_L        , "xu"                    ), // ぅ
+  NG_KANA(S_NONE, B_Q|B_N        , "xo"                    ), // ぉ
+  NG_KANA(S_NONE, B_Q|B_DOT      , "xwa"                   ), // ゎ
+  // 清音拗音
+  NG_KANA(S_NONE, B_H|B_W        , "kya"                   ), // きゃ
+  NG_KANA(S_NONE, B_H|B_E        , "rya"                   ), // りゃ
+  NG_KANA(S_NONE, B_H|B_R        , "sya"                   ), // しゃ
+  NG_KANA(S_NONE, B_H|B_S        , "mya"                   ), // みゃ
+  NG_KANA(S_NONE, B_H|B_D        , "nya"                   ), // にゃ
+  NG_KANA(S_NONE, B_H|B_G        , "tya"                   ), // ちゃ
+  NG_KANA(S_NONE, B_H|B_X        , "hya"                   ), // ひゃ
+  NG_KANA(S_NONE, B_P|B_W        , "kyu"                   ), // きゅ
+  NG_KANA(S_NONE, B_P|B_E        , "ryu"                   ), // りゅ
+  NG_KANA(S_NONE, B_P|B_R        , "syu"                   ), // しゅ
+  NG_KANA(S_NONE, B_P|B_S        , "myu"                   ), // みゅ
+  NG_KANA(S_NONE, B_P|B_D        , "nyu"                   ), // にゅ
+  NG_KANA(S_NONE, B_P|B_G        , "tyu"                   ), // ちゅ
+  NG_KANA(S_NONE, B_P|B_X        , "hyu"                   ), // ひゅ
+  NG_KANA(S_NONE, B_I|B_W        , "kyo"                   ), // きょ
+  NG_KANA(S_NONE, B_I|B_E        , "ryo"                   ), // りょ
+  NG_KANA(S_NONE, B_I|B_R        , "syo"                   ), // しょ
+  NG_KANA(S_NONE, B_I|B_S        , "myo"                   ), // みょ
+  NG_KANA(S_NONE, B_I|B_D        , "nyo"                   ), // にょ
+  NG_KANA(S_NONE, B_I|B_G        , "tyo"                   ), // ちょ
+  NG_KANA(S_NONE, B_I|B_X        , "hyo"                   ), // ひょ
+  // 濁音・半濁音拗音
+  NG_KANA(S_NONE, B_J|B_H|B_W    , "gya"                   ), // ぎゃ
+  NG_KANA(S_NONE, B_J|B_H|B_R    , "zya"                   ), // じゃ
+  NG_KANA(S_NONE, B_J|B_H|B_G    , "dya"                   ), // ぢゃ
+  NG_KANA(S_NONE, B_J|B_H|B_X    , "bya"                   ), // びゃ
+  NG_KANA(S_NONE, B_J|B_P|B_W    , "gyu"                   ), // ぎゅ
+  NG_KANA(S_NONE, B_J|B_P|B_R    , "zyu"                   ), // じゅ
+  NG_KANA(S_NONE, B_J|B_P|B_G    , "dyu"                   ), // ぢゅ
+  NG_KANA(S_NONE, B_J|B_P|B_X    , "byu"                   ), // びゅ
+  NG_KANA(S_NONE, B_J|B_I|B_W    , "gyo"                   ), // ぎょ
+  NG_KANA(S_NONE, B_J|B_I|B_R    , "zyo"                   ), // じょ
+  NG_KANA(S_NONE, B_J|B_I|B_G    , "dyo"                   ), // ぢょ
+  NG_KANA(S_NONE, B_J|B_I|B_X    , "byo"                   ), // びょ
+  NG_KANA(S_NONE, B_M|B_X|B_I    , "pyo"                   ), // ぴょ
+  NG_KANA(S_NONE, B_M|B_X|B_P    , "pyu"                   ), // ぴゅ
+  NG_KANA(S_NONE, B_M|B_X|B_H    , "pya"                   ), // ぴゃ
+  // 外来音
+  NG_KANA(S_NONE, B_M|B_E|B_P    , "texyu"                 ), // てゅ
+  NG_KANA(S_NONE, B_M|B_E|B_K    , "thi"                   ), // てぃ
+  NG_KANA(S_NONE, B_J|B_E|B_P    , "dhu"                   ), // でゅ
+  NG_KANA(S_NONE, B_J|B_E|B_K    , "dhi"                   ), // でぃ
+  NG_KANA(S_NONE, B_M|B_D|B_L    , "toxu"                  ), // とぅ
+  NG_KANA(S_NONE, B_J|B_D|B_L    , "doxu"                  ), // どぅ
+  NG_KANA(S_NONE, B_M|B_R|B_O    , "sye"                   ), // しぇ
+  NG_KANA(S_NONE, B_M|B_G|B_O    , "tye"                   ), // ちぇ
+  NG_KANA(S_NONE, B_J|B_R|B_O    , "zye"                   ), // じぇ
+  NG_KANA(S_NONE, B_J|B_G|B_O    , "dye"                   ), // ぢぇ
+  NG_KANA(S_NONE, B_V|B_SCLN|B_O , "fe"                    ), // ふぇ
+  NG_KANA(S_NONE, B_V|B_SCLN|B_P , "fyu"                   ), // ふゅ
+  NG_KANA(S_NONE, B_V|B_SCLN|B_J , "fa"                    ), // ふぁ
+  NG_KANA(S_NONE, B_V|B_SCLN|B_K , "fi"                    ), // ふぃ
+  NG_KANA(S_NONE, B_V|B_SCLN|B_N , "fo"                    ), // ふぉ
+  NG_KANA(S_NONE, B_F|B_L|B_O    , "ve"                    ), // ヴぇ
+  NG_KANA(S_NONE, B_F|B_L|B_P    , "vuxyu"                 ), // ヴゅ
+  NG_KANA(S_NONE, B_F|B_L|B_J    , "va"                    ), // ヴぁ
+  NG_KANA(S_NONE, B_F|B_L|B_K    , "vi"                    ), // ヴぃ
+  NG_KANA(S_NONE, B_F|B_L|B_SCLN , "vu"                    ), // ヴ
+  NG_KANA(S_NONE, B_F|B_L|B_N    , "vo"                    ), // ヴぉ
+  NG_KANA(S_NONE, B_V|B_L|B_O    , "we"                    ), // うぇ
+  NG_KANA(S_NONE, B_V|B_L|B_K    , "wi"                    ), // うぃ
+  NG_KANA(S_NONE, B_V|B_L|B_N    , "uxo"                   ), // うぉ
+  NG_KANA(S_NONE, B_V|B_K|B_O    , "ixe"                   ), // いぇ
+  NG_KANA(S_NONE, B_V|B_L|B_J    , "tsa"                   ), // つぁ
+  NG_KANA(S_NONE, B_V|B_H|B_O    , "kuxe"                  ), // くぇ
+  NG_KANA(S_NONE, B_V|B_H|B_J    , "kuxa"                  ), // くぁ
+  NG_KANA(S_NONE, B_V|B_H|B_K    , "kuxi"                  ), // くぃ
+  NG_KANA(S_NONE, B_V|B_H|B_N    , "kuxo"                  ), // くぉ
+  NG_KANA(S_NONE, B_V|B_H|B_DOT  , "kuxwa"                 ), // くゎ
+  NG_KANA(S_NONE, B_F|B_H|B_O    , "guxe"                  ), // ぐぇ
+  NG_KANA(S_NONE, B_F|B_H|B_J    , "guxa"                  ), // ぐぁ
+  NG_KANA(S_NONE, B_F|B_H|B_K    , "guxi"                  ), // ぐぃ
+  NG_KANA(S_NONE, B_F|B_H|B_N    , "guxo"                  ), // ぐぉ
+  NG_KANA(S_NONE, B_F|B_H|B_DOT  , "guxwa"                 ), // ぐゎ
+  // オン/オフ・Enter
+  NG_ACT (S_NONE, B_H|B_J        , ACT_NG_ON               ), // {vkF2}
+  NG_ACT (S_SHFT, B_H|B_J        , ACT_NG_ON               ), // {vkF2}
+  NG_ACT (S_NONE, B_G|B_F        , ACT_NG_OFF              ), // {vk1D}
+  NG_ACT (S_SHFT, B_G|B_F        , ACT_NG_OFF              ), // {vk1D}
+  NG_KANA(S_NONE, B_V|B_M        , SS_TAP(X_ENTER)         ), // {Enter}
+  NG_KANA(S_SHFT, B_V|B_M        , SS_TAP(X_ENTER)         ), // {Enter}
+  // 編集モード DF
+  NG_ACT (S_DF,   B_Y            , ACT_HOME                ), // {Home}
+  NG_ACT (S_DF,   B_U            , ACT_DEL_TO_END          ), // +{End}{BS}
+  NG_ACT (S_DF,   B_I            , ACT_SAIHENKAN           ), // {vk1Csc079}
+  NG_KANA(S_DF,   B_O            , SS_TAP(X_DELETE)        ), // {Del}
+  NG_ACT (S_DF,   B_P            , ACT_S_ESC3              ), // +{Esc 3}
+  NG_ACT (S_DF,   B_H            , ACT_ENT_END             ), // {Enter}{End}
+  NG_ACT (S_DF,   B_J            , ACT_UP                  ), // {↑}
+  NG_ACT (S_DF,   B_K            , ACT_S_UP                ), // +{↑}
+  NG_ACT (S_DF,   B_L            , ACT_S_UP7               ), // +{↑ 7}
+  NG_ACT (S_DF,   B_SCLN         , ACT_KATAKANA            ), // ^i
+  NG_ACT (S_DF,   B_N            , ACT_END                 ), // {End}
+  NG_ACT (S_DF,   B_M            , ACT_DOWN                ), // {↓}
+  NG_ACT (S_DF,   B_COMM         , ACT_S_DOWN              ), // +{↓}
+  NG_ACT (S_DF,   B_DOT          , ACT_S_DOWN7             ), // +{↓ 7}
+  NG_ACT (S_DF,   B_SLSH         , ACT_HIRAGANA            ), // ^u
+  // 編集モード JK
+  NG_ACT (S_JK,   B_Q            , ACT_EOF                 ), // ^{End}
+  NG_UC  (S_JK,   B_W            , "／"                    ), // ／{改行}
+  NG_ACT (S_JK,   B_R            , ACT_SAVE                ), // ^s
+  NG_KANA(S_JK,   B_T            , SS_TAP(X_SLASH)         ), // ・
+  NG_ACT (S_JK,   B_A            , ACT_ELLIPSIS            ), // ……{改行}
+  NG_UC  (S_JK,   B_S            , "『"                    ), // 『{改行}
+  NG_UC  (S_JK,   B_D            , "？"                    ), // ？{改行}
+  NG_UC  (S_JK,   B_F            , "「"                    ), // 「{改行}
+  NG_UC  (S_JK,   B_G            , "（"                    ), // （{改行}
+  NG_ACT (S_JK,   B_Z            , ACT_DASH                ), // ――{改行}
+  NG_UC  (S_JK,   B_X            , "』"                    ), // 』{改行}
+  NG_UC  (S_JK,   B_C            , "！"                    ), // ！{改行}
+  NG_UC  (S_JK,   B_V            , "」"                    ), // 」{改行}
+  NG_UC  (S_JK,   B_B            , "）"                    ), // ）{改行}
+  // 編集モード CV
+  NG_ACT (S_CV,   B_Y            , ACT_S_HOME              ), // +{Home}
+  NG_ACT (S_CV,   B_U            , ACT_CUT                 ), // ^x
+  NG_ACT (S_CV,   B_I            , ACT_SAIHENKAN           ), // {vk1Csc079}
+  NG_ACT (S_CV,   B_O            , ACT_PASTE               ), // ^v
+  NG_ACT (S_CV,   B_P            , ACT_UNDO                ), // ^z
+  NG_ACT (S_CV,   B_H            , ACT_COPY                ), // ^c
+  NG_ACT (S_CV,   B_J            , ACT_LEFT                ), // {←}
+  NG_ACT (S_CV,   B_K            , ACT_RIGHT               ), // {→}
+  NG_ACT (S_CV,   B_L            , ACT_S_LEFT7             ), // +{← 7}
+  NG_ACT (S_CV,   B_SCLN         , ACT_S_RIGHT7            ), // +{→ 7}
+  NG_ACT (S_CV,   B_N            , ACT_S_END               ), // +{End}
+  NG_ACT (S_CV,   B_M            , ACT_S_LEFT              ), // +{←}
+  NG_ACT (S_CV,   B_COMM         , ACT_S_RIGHT             ), // +{→}
+  NG_ACT (S_CV,   B_DOT          , ACT_SELECT_LINE         ), // {End}+{Home}
+  NG_ACT (S_CV,   B_SLSH         , ACT_REDO                ), // ^y
+  // 編集モード M,
+  NG_UC  (S_MC,   B_Q            , "｜"                    ), // ｜{改行}
+  NG_ACT (S_MC,   B_W            , ACT_MCW                 ), // 　　　×　　　×　　　×{改行}
+  NG_ACT (S_MC,   B_E            , ACT_MCE                 ), // {Home}{→}{End}{Del 2}{←}
+  NG_ACT (S_MC,   B_R            , ACT_MCR                 ), // {Home}{改行}{Space 1}{←}
+  NG_UC  (S_MC,   B_T            , "○"                    ), // ○{改行}
+  NG_UC  (S_MC,   B_A            , "《"                    ), // 《{改行}
+  NG_UC  (S_MC,   B_S            , "【"                    ), // 【{改行}
+  NG_ACT (S_MC,   B_D            , ACT_MCD                 ), // {Home}{→}{End}{Del 4}{←}
+  NG_ACT (S_MC,   B_F            , ACT_MCF                 ), // {Home}{改行}{Space 3}{←}
+  NG_ACT (S_MC,   B_G            , ACT_MCG                 ), // {Space 3}
+  NG_UC  (S_MC,   B_Z            , "》"                    ), // 》{改行}
+  NG_UC  (S_MC,   B_X            , "】"                    ), // 】{改行}
+  NG_ACT (S_MC,   B_C            , ACT_MCC                 ), // 」{改行}
+  NG_ACT (S_MC,   B_V            , ACT_MCV                 ), // 」{改行}「
+  NG_ACT (S_MC,   B_B            , ACT_MCB                 ), // 」{改行}{Space}
 };
 
 // 薙刀式のレイヤー、オンオフするキー
@@ -462,12 +464,11 @@ void set_naginata(uint8_t layer, uint16_t *onk, uint16_t *offk) {
   ngoff_keys[0] = *offk;
   ngoff_keys[1] = *(offk+1);
 
-  initializeListArray(&nginput);
+  pending.count = 0;
 
   naginata_config.raw = eeconfig_read_user();
   if (naginata_config.os != NG_WIN && naginata_config.os != NG_MAC && naginata_config.os != NG_LINUX) {
     naginata_config.os = NG_WIN;
-    naginata_config.tategaki = 1;
     naginata_config.hid_sync_off = 0;
     eeconfig_update_user(naginata_config.raw);
   }
@@ -554,11 +555,6 @@ void ng_set_unicode_mode(uint8_t os) {
   }
 }
 
-void tategaki_toggle(void) {
-  naginata_config.tategaki ^= 1;
-  eeconfig_update_user(naginata_config.raw);
-}
-
 void ng_show_os(void) {
   switch (naginata_config.os) {
     case NG_WIN:
@@ -571,28 +567,12 @@ void ng_show_os(void) {
       send_string("linux");
       break;
   }
-  if (naginata_config.tategaki) {
-    send_string("/tate");
-  } else {
-    send_string("/yoko");
-  }
 #ifdef RAW_ENABLE
-  if (naginata_hid_sync_state()) {
-    send_string("/hid");
-  } else {
-    send_string("/nohid");
-  }
+  send_string(naginata_hid_sync_state() ? "/hid" : "/nohid");
 #endif
 }
 
-#define MAX_STRLEN 40
-static void ng_send_unicode_string_P(const char *pstr) {
-  // 修正: 終端NUL分の1バイトを確保。以前はstr[MAX_STRLEN]でlen==MAX_STRLENの
-  //       ときにstrcpy_Pがスタックを1バイト破壊していた
-  if (strlen_P(pstr) > MAX_STRLEN) return;
-  char str[MAX_STRLEN + 1];
-  strcpy_P(str, pstr);
-
+static void ng_send_unicode_string(const char *str) {
   switch (naginata_config.os) {
     case NG_LINUX:
       tap_code(KC_INTERNATIONAL_5);
@@ -609,9 +589,16 @@ static void ng_send_unicode_string_P(const char *pstr) {
   }
 }
 
+#define MAX_STRLEN 40
+static void ng_send_unicode_string_P(const char *pstr) {
+  if (strlen_P(pstr) > MAX_STRLEN) return;
+  char str[MAX_STRLEN + 1]; // PROGMEMからRAMへ展開する一時バッファ
+  strcpy_P(str, pstr);
+  ng_send_unicode_string(str);
+}
+
 // modifierが押されたら薙刀式レイヤーをオフしてベースレイヤーに戻す
-// get_mods()がうまく動かない
-static int n_modifier = 0;
+static int n_modifier = 0; // 現在押下中の修飾キー数
 
 static bool process_modifier(uint16_t keycode, keyrecord_t *record) {
   if (IS_MODIFIER_KEYCODE(keycode) || IS_QK_MOD_TAP(keycode)) {
@@ -635,19 +622,15 @@ static uint8_t nkeypress = 0; // 同時にキーを押している数
 
 // 薙刀式の起動処理(容量が大きいCOMBOを使わない)
 static bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
-  // キープレス
   if (record->event.pressed) {
     nkeypress++;
     // 1キー目、JKの前に他のキーを押していないこと
     if (fghj_buf == 0 && nkeypress == 1) {
-      // かなオンキーの場合
       if (keycode == ngon_keys[0] || keycode == ngon_keys[1] || keycode == ngoff_keys[0] || keycode == ngoff_keys[1]) {
         fghj_buf = keycode;
         return false;
       }
-    // ２キー目
     } else {
-      // ２キー目、１キー目、両方ともかなオンキー
       if ((keycode == ngon_keys[0] && fghj_buf == ngon_keys[1]) ||
           (keycode == ngon_keys[1] && fghj_buf == ngon_keys[0])) {
         naginata_on();
@@ -660,9 +643,7 @@ static bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
         fghj_buf = 0;
         nkeypress = 0;
         return false;
-      // ２キー目はかなオンキーではない
       } else {
-        // 修正: fghj_bufが0のときtap_code(KC_NO)を送らないようガード
         if (fghj_buf > 0) tap_code(fghj_buf); // 1キー目を出力
         fghj_buf = 0;
         nkeypress = 0;
@@ -671,7 +652,6 @@ static bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
     }
   } else {
     nkeypress = 0;
-    // J/K単押しだった
     if (fghj_buf > 0) {
       tap_code(fghj_buf);
       fghj_buf = 0;
@@ -680,8 +660,8 @@ static bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
       if (IS_MODIFIER_KEYCODE(keycode)) {
         unregister_code(keycode);
       } else if (IS_QK_MOD_TAP(keycode)) {
-        uint8_t mods = QK_MOD_TAP_GET_MODS(keycode);
-        bool is_right = (mods & 0x10) != 0;
+        uint8_t mods = QK_MOD_TAP_GET_MODS(keycode); // Mod-Tapに埋め込まれた5bit修飾情報
+        bool is_right = (mods & 0x10) != 0;          // bit4が1なら右側の修飾キー
         if (mods & MOD_LCTL)
           unregister_code(is_right ? KC_RIGHT_CTRL : KC_LEFT_CTRL);
         if (mods & MOD_LSFT)
@@ -701,7 +681,7 @@ static bool enable_naginata(uint16_t keycode, keyrecord_t *record) {
 
 // バッファをクリアする
 static void naginata_clear(void) {
-  initializeListArray(&nginput);
+  pending.count = 0;
   n_modifier = 0;
   nkeypress = 0;
   fghj_buf = 0;
@@ -713,24 +693,81 @@ static void naginata_clear(void) {
   last_was_renzoku = false;
 }
 
-// 薙刀式の入力処理
-bool process_naginata(uint16_t keycode, keyrecord_t *record) {
+// 未確定チャンクを確定出力して空にする。
+// ng_type()内でnaginata_on/offが呼ばれても再入しないよう、先にpendingを空にする。
+static void flush_pending(void) {
+  if (pending.count == 0) return;
+  NGChord chord = pending; // pendingをクリアする前に出力対象を退避
+  pending.count = 0;
+  defer_flush = false;
+  ng_type(&chord);
+}
 
-  if (record->event.pressed) {
-    n_pressed_keys++;
-  } else {
-    if (n_pressed_keys > 0) {
-      n_pressed_keys--;
+// 連続シフトの補完処理。
+// 編集モード(DF/CV/JK/M,)やSpace・濁音キー(F/V/J/M)を押しっぱなしのまま
+// 2文字目以降を押したとき、すでに前の文字で消費されたシフトキー群を
+// pressed_keysから補完してchordの先頭に付け直す。
+static bool try_renzoku_shift(NGChord *chord, uint16_t keycode) {
+  // 連続シフト対象のキー組(2キーシフトを優先して先に判定する)
+  static const uint16_t rs[9][2] = {
+    {NG_D, NG_F}, {NG_C, NG_V}, {NG_J, NG_K}, {NG_M, NG_COMM},
+    {NG_SHFT, 0}, {NG_F, 0}, {NG_V, 0}, {NG_J, 0}, {NG_M, 0},
+  };
+  uint32_t current = chord_bits(chord); // 補完前のchordが持つビット集合
+
+  for (uint8_t i = 0; i < sizeof(rs) / sizeof(rs[0]); i++) {
+    uint32_t mask = ng_keybit(rs[i][0]) | (rs[i][1] ? ng_keybit(rs[i][1]) : 0UL); // 判定対象のシフトキービット
+    // 該当シフトが押されていない、またはすでにchordに含まれているなら即スキップ
+    if ((pressed_keys & mask) != mask || (current & mask) == mask) continue;
+    // 今押されたキー自身がシフト側の一部なら補完対象外
+    if (rs[i][0] == keycode || rs[i][1] == keycode) continue;
+
+    // [シフトキー群, 現在のchord...] を組み立てて辞書に完全一致するか確認
+    NGChord cand = { .count = 0 }; // 連続シフト補完後の候補チャンク
+    cand.keys[cand.count++] = rs[i][0];
+    if (rs[i][1]) cand.keys[cand.count++] = rs[i][1];
+    if (cand.count + chord->count > NG_MAX_KEYS) continue;
+    for (uint8_t j = 0; j < chord->count; j++) {
+      cand.keys[cand.count++] = chord->keys[j];
+    }
+
+    if (count_kana_entries(&cand, true) > 0) {
+      *chord = cand;
+      return true;
     }
   }
-  if (n_pressed_keys == 0)
+  return false;
+}
+
+// 薙刀式のメイン入力ハンドラ(キーマップのprocess_record_userから呼ぶ)。
+// 戻り値: false = 薙刀式側で処理・消費済み / true = QMKの通常キー処理へ渡す
+//
+// 処理の全体フロー:
+//   1. 全キーの押下数カウンタ更新と、レイヤー状態の不整合補正
+//   2. OS切替・設定キー(NGSW_*, NG_SHOS, NG_HIDS)の処理(オン/オフ共通)
+//   3. 薙刀式オフ時はenable_naginata()へ委譲(HJ/FGによる起動・終了監視)
+//   4. 修飾キーはベースレイヤーへ一時退避し、QMK本体の処理へ流す
+//   5. 薙刀式キー(NG_Q..NG_SHFT2)の押下/離鍵をpendingチャンクで状態管理する
+bool process_naginata(uint16_t keycode, keyrecord_t *record) {
+  // 押下中の総キー数を追跡する。
+  // レイヤー切替を跨いだ離鍵等でpressed_keysのビットが取り残されるのを防ぐため、
+  // すべてのキーが離されたタイミングでpressed_keysを強制クリアする。
+  if (record->event.pressed) {
+    n_pressed_keys++;
+  } else if (n_pressed_keys > 0) {
+    n_pressed_keys--;
+  }
+  if (n_pressed_keys == 0) {
     pressed_keys = 0;
+  }
 
   #if defined(CONSOLE_ENABLE)
-      uprintf(">process_naginata pressed_keys=%lu, %d\n", pressed_keys, n_pressed_keys);
+    uprintf(">process_naginata pressed_keys=%lu, %d\n", pressed_keys, n_pressed_keys);
   #endif
 
-  // まれに薙刀モードオンのまま、レイヤーがオフになることがあるので、対策
+  // まれに薙刀モードとレイヤー状態がずれることがあるため、毎回整合性を補正する:
+  // - 修飾キー非押下時: is_naginataとnaginata_layerのオン/オフを一致させる
+  // - 修飾キー押下時:   ショートカット入力を妨げないようnaginata_layerをオフに保つ
   if (n_modifier == 0 && is_naginata && !layer_state_is(naginata_layer))
     layer_on(naginata_layer);
   if (n_modifier == 0 && !is_naginata && layer_state_is(naginata_layer))
@@ -738,7 +775,7 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
   if (n_modifier > 0 && layer_state_is(naginata_layer))
     layer_off(naginata_layer);
 
-  // OS切り替え(UNICODE出力)
+  // OS切り替え・設定キー(薙刀式のオン/オフに関わらず常に受け付ける)
   if (record->event.pressed) {
     switch (keycode) {
       case NGSW_WIN:
@@ -753,176 +790,140 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
       case NG_SHOS:
         ng_show_os();
         return false;
-      case NG_TAYO:
-        tategaki_toggle();
-        return false;
       case NG_HIDS:
         naginata_hid_sync_toggle();
         return false;
     }
   }
 
+  // 薙刀式オフ時は、通常キーを通しつつオン/オフ同時押し(HJ/FG)のみ監視する
   if (!is_naginata)
-    // return true;
     return enable_naginata(keycode, record);
 
+  // 修飾キー(Ctrl/Cmd/Alt/Shift, Mod-Tap)はレイヤーを一時オフしてQMK本体に任せる
   if (process_modifier(keycode, record))
     return true;
 
+  // 薙刀式キー(NG_Q..NG_SHFT2)の同時押し・シフト・ロールオーバー処理
   if (keycode >= NG_Q && keycode <= NG_SHFT2) {
     if (record->event.pressed) {
       #if defined(CONSOLE_ENABLE)
-          uprintf(">process_naginata pressed=%u nginput.size=%u\n", keycode, nginput.size);
+        uprintf(">process_naginata pressed=%u pending.count=%u\n", keycode, pending.count);
       #endif
 
-      pressed_keys |= ng_key[keycode - NG_Q]; // キーの重ね合わせ
+      // 現在押下中の薙刀式キー集合へこのキーのビットを立てる
+      pressed_keys |= ng_keybit(keycode);
 
+      // (1) 現在のpendingに結合するか、手前を確定して新しいチャンクを開始する
       if (keycode == NG_SHFT || keycode == NG_SHFT2) {
-        NGList a;
-        initializeList(&a);
-        addToList(&a, keycode);
-        addToListArray(&nginput, &a);
+        // Spaceシフトは先押し専用(後置シフト禁止)のため、
+        // 直前の文字キーと結合させず、必ず手前のpendingを確定してから新規開始する
+        flush_pending();
+        pending.keys[0] = keycode;
+        pending.count = 1;
       } else {
+        // ロールオーバー判定用に、最後に押した文字キーとその時刻を記録する
         last_pressed_kc = keycode;
         last_press_time = record->event.time;
-        NGList a;
-        NGList b;
-        bool added = false;
-        if (nginput.size > 0) {
-          copyList(&(nginput.elements[nginput.size - 1]), &a);
-          copyList(&a, &b);
-          added = addToList(&b, keycode);
+
+        // 前のpendingに今回のキーを足したとき辞書に前方一致候補があるか調べる。
+        // 例: pending=[F] に U を足すと [F, U]("ざ") がヒットするので結合する。
+        //     pending=[F] に A を足しても候補0なので、[F]("か")を確定し [A] で開始する。
+        // 同じキーの連打や最大キー数(3)超過は結合対象外とする。
+        NGChord next = pending;  // 今回のキーを末尾に足した結合候補
+        bool can_combine = false; // 結合候補が辞書の前方一致に存在するか
+        if (pending.count > 0 && pending.count < NG_MAX_KEYS &&
+            pending.keys[pending.count - 1] != keycode) {
+          next.keys[next.count++] = keycode;
+          can_combine = (count_kana_entries(&next, false) > 0);
         }
 
-        // 前のキーとの同時押しの可能性があるなら前に足す
-        // 同じキー連打を除外
-        if (nginput.size > 0 && added && a.elements[a.size - 1] != keycode && number_of_candidates(&b) > 0) {
-          removeFromListArrayAt(&nginput, nginput.size - 1);
-          addToListArray(&nginput, &b);
-        // 前のキーと同時押しはない
+        if (can_combine) {
+          pending = next;
         } else {
-          // 連続シフトではない
-          NGList e;
-          initializeList(&e);
-          addToList(&e, keycode);
-          addToListArray(&nginput, &e);
+          flush_pending();
+          pending.keys[0] = keycode;
+          pending.count = 1;
         }
       }
 
-      // 連続シフト
-      bool renzoku = false;
-      static const uint16_t rs[10][2] = {{NG_D, NG_F}, {NG_C, NG_V}, {NG_J, NG_K}, {NG_M, NG_COMM}, {NG_SHFT, 0}, {NG_SHFT2, 0}, {NG_F, 0}, {NG_V, 0}, {NG_J, 0}, {NG_M, 0}};
-      uint32_t keyset = 0UL;
-      for (int i = 0; i < nginput.elements[nginput.size - 1].size; i++) {
-        keyset |= ng_key[nginput.elements[nginput.size - 1].elements[i] - NG_Q];
-      }
-      for (int i = 0; i < 10; i++) {
-        NGList rskc;
-        initializeList(&rskc);
-        addToList(&rskc, rs[i][0]);
-        if (rs[i][1] > 0) {
-          addToList(&rskc, rs[i][1]);
-        }
-
-        int c = includeList(&rskc, keycode);
-        uint32_t brs = 0UL;
-        for (int j = 0; j < rskc.size; j++) {
-          brs |=  ng_key[rskc.elements[j] - NG_Q];
-        }
-
-        NGList l = nginput.elements[nginput.size - 1];
-        for (int j = 0; j < l.size; j++) {
-          addToList(&rskc, l.elements[j]);
-        }
-
-        if (c <  0 && ((brs & pressed_keys) == brs) &&  (keyset & brs) != brs && number_of_matches(&rskc) >  0) {
-          nginput.elements[nginput.size - 1] = rskc;
-          renzoku = true;
-          break;
-        }
-      }
+      // (2) 押しっぱなしのシフトキー群があれば連続シフトとして先頭に補完する。
+      // 例: D+Fを押したままJ(↑)を打って消費した後、続けてKを押すと[D, F, K](+↑)になる。
+      // 連続シフト由来かどうかをlast_was_renzokuに保持し、離鍵時のロールオーバー誤分割を防ぐ。
+      bool renzoku = try_renzoku_shift(&pending, keycode); // 連続シフトが適用されたか
       last_was_renzoku = renzoku;
 
-      if (nginput.size > 1) {
-        ng_type(&(nginput.elements[0]));
-        removeFromListArrayAt(&nginput, 0);
-        defer_flush = false;
-      } else if (number_of_candidates(&(nginput.elements[0])) == 1) {
-        // 文字キー2打鍵の結合は、重なり時間が閾値未満なら個別打鍵に分割される
-        // 可能性があるため、確定出力を保留する(naginata_taskで閾値経過後に出力)。
-        // シフトキーとの結合・3キー同時押し・連続シフトは分割対象外なので即出力する
-        int n_moji = 0;
-        for (int i = 0; i < nginput.elements[0].size; i++) {
-          if (nginput.elements[0].elements[i] != NG_SHFT && nginput.elements[0].elements[i] != NG_SHFT2) {
+      // (3) 候補が1件に確定した場合の出力判定
+      // 戻り値が2(複数候補または3キー同時押しの途中)なら、次のキーや離鍵を待つため出力しない。
+      if (count_kana_entries(&pending, false) == 1) {
+        // 文字キー2打鍵の結合(例: F+U="ざ")は、重なり時間がNG_MIN_OVERLAP_MS未満なら
+        // 離鍵時に個別打鍵("か"+BS)へ分割される可能性があるため、即出力せず保留する。
+        // 閾値経過後はnaginata_task()が確定出力を行う。
+        // 一方、Spaceシフト結合・3キー同時押し・連続シフトは分割対象外なので即出力する。
+        uint8_t n_moji = 0; // pending内の文字キー数(Spaceシフトを除く)
+        for (uint8_t i = 0; i < pending.count; i++) {
+          if (pending.keys[i] != NG_SHFT && pending.keys[i] != NG_SHFT2) {
             n_moji++;
           }
         }
         if (NG_MIN_OVERLAP_MS > 0 && n_moji == 2 && !renzoku) {
           defer_flush = true;
         } else {
-          ng_type(&(nginput.elements[0]));
-          removeFromListArrayAt(&nginput, 0);
+          flush_pending();
         }
       }
 
       #if defined(CONSOLE_ENABLE)
-        uprintf("<process_naginata pressed=%u nginput.size=%u\n", keycode, nginput.size);
+        uprintf("<process_naginata pressed=%u pending.count=%u\n", keycode, pending.count);
       #endif
 
     } else { // key release
       #if defined(CONSOLE_ENABLE)
-          uprintf(">process_naginata released=%u nginput.size=%u\n", keycode, nginput.size);
+        uprintf(">process_naginata released=%u pending.count=%u\n", keycode, pending.count);
       #endif
 
-      // 先に押していた文字キーが、後から押した文字キーとの重なり閾値未満で
-      // 離された場合(ロールオーバー)、同時押しではなく個別打鍵として分割する
-      if (NG_MIN_OVERLAP_MS > 0 && nginput.size > 0 && !last_was_renzoku &&
-          keycode != NG_SHFT && keycode != NG_SHFT2) {
-        NGList *last = &(nginput.elements[nginput.size - 1]);
-        if (last->size == 2 &&
-            keycode != last_pressed_kc &&
-            last->elements[last->size - 1] == last_pressed_kc &&
-            includeList(last, keycode) >= 0 &&
-            TIMER_DIFF_16(record->event.time, last_press_time) < NG_MIN_OVERLAP_MS) {
-          last->size--; // 末尾(最後に押したキー)を外し、独立要素として追加
-          NGList e;
-          initializeList(&e);
-          addToList(&e, last_pressed_kc);
-          addToListArray(&nginput, &e);
-          defer_flush = false;
-          // 分割により手前の要素はこれ以上結合されないので確定出力する
-          while (nginput.size > 1) {
-            ng_type(&(nginput.elements[0]));
-            removeFromListArrayAt(&nginput, 0);
-          }
-        }
+      // (1) ロールオーバー分割判定:
+      // 文字キー2打鍵の結合中(pending.count == 2、連続シフト由来でない)に、
+      // 先に押した方のキー(keycode != last_pressed_kc)が、後から押したキーの押下から
+      // NG_MIN_OVERLAP_MS未満で離された場合は「同時押しではなく高速な連続打鍵」とみなし、
+      // 1キー目だけを即出力して2キー目をpendingに残す。
+      if (NG_MIN_OVERLAP_MS > 0 && pending.count == 2 && !last_was_renzoku &&
+          keycode != NG_SHFT && keycode != NG_SHFT2 &&
+          keycode != last_pressed_kc &&
+          pending.keys[1] == last_pressed_kc &&
+          chord_contains(&pending, keycode) &&
+          TIMER_DIFF_16(record->event.time, last_press_time) < NG_MIN_OVERLAP_MS) {
+        NGChord first = { .keys = { pending.keys[0] }, .count = 1 }; // 先に押された1キー目のみを切り出し
+        pending.keys[0] = last_pressed_kc;
+        pending.count = 1;
+        defer_flush = false;
+        ng_type(&first);
       }
 
-      pressed_keys &= ~ng_key[keycode - NG_Q]; // キーの重ね合わせ
+      // (2) 離されたキーのビットをpressed_keysから落とす
+      pressed_keys &= ~ng_keybit(keycode);
 
+      // (3) 離鍵に伴う確定出力:
+      // - すべての薙刀式キーが離された(pressed_keys == 0)なら、残っているpendingを確定出力する
+      // - まだ他キーを押下中でも、候補が1件に確定していれば出力する。
+      //   ただしdefer_flush保留中は、pendingと無関係な別キーの離鍵で早期確定させないよう、
+      //   pending自身の構成キー(例: 後押しキーが先に離された場合)の離鍵時のみ確定を許す。
       if (pressed_keys == 0UL) {
-        while (nginput.size > 0) {
-          ng_type(&(nginput.elements[0]));
-          removeFromListArrayAt(&nginput, 0);
-        }
-        defer_flush = false;
-      } else {
-        if (nginput.size > 0 &&
-            (!defer_flush || includeList(&(nginput.elements[0]), keycode) >= 0) &&
-            number_of_candidates(&(nginput.elements[0])) == 1) {
-          ng_type(&(nginput.elements[0]));
-          removeFromListArrayAt(&nginput, 0);
-          defer_flush = false;
-        }
+        flush_pending();
+      } else if (pending.count > 0 &&
+                 (!defer_flush || chord_contains(&pending, keycode)) &&
+                 count_kana_entries(&pending, false) == 1) {
+        flush_pending();
       }
 
       #if defined(CONSOLE_ENABLE)
-          uprintf("<process_naginata released=%u nginput.size=%u\n", keycode, nginput.size);
+        uprintf("<process_naginata released=%u pending.count=%u\n", keycode, pending.count);
       #endif
     }
     return false;
   }
 
+  // 薙刀式キー以外(Enter、矢印、レイヤーキーなど)はQMK本体の処理へ流す
   return true;
 }
 
@@ -930,9 +931,8 @@ bool process_naginata(uint16_t keycode, keyrecord_t *record) {
 void naginata_task(void) {
   if (defer_flush && timer_elapsed(last_press_time) >= NG_MIN_OVERLAP_MS) {
     defer_flush = false;
-    if (nginput.size > 0 && number_of_candidates(&(nginput.elements[0])) == 1) {
-      ng_type(&(nginput.elements[0]));
-      removeFromListArrayAt(&nginput, 0);
+    if (pending.count > 0 && count_kana_entries(&pending, false) == 1) {
+      flush_pending();
     }
   }
 }
@@ -941,707 +941,317 @@ __attribute__((weak)) void housekeeping_task_user(void) {
   naginata_task();
 }
 
-// キー入力を文字に変換して出力する
-static void ng_type(NGList *keys) {
+// --- OS別・編集モード共通ヘルパー ---
+
+// Win/LinuxとMacで異なるショートカットを1行で出し分ける
+static void tap_os_key(uint16_t win_kc, uint16_t mac_kc) {
+  tap_code16(naginata_config.os == NG_MAC ? mac_kc : win_kc);
+}
+
+// 同じキーを指定回数タップする
+static void tap_repeat(uint8_t kc, uint8_t count) {
+  for (uint8_t i = 0; i < count; i++) {
+    tap_code(kc);
+  }
+}
+
+// Shiftを押した状態で指定キーを繰り返しタップする(範囲選択など)
+static void tap_shifted(uint8_t kc, uint8_t count) {
+  register_code(KC_LSFT);
+  tap_repeat(kc, count);
+  unregister_code(KC_LSFT);
+}
+
+static void ng_home(void) {
+  tap_os_key(KC_HOME, LCTL(KC_A));
+}
+
+static void ng_end(void) {
+  tap_os_key(KC_END, LCTL(KC_E));
+}
+
+static void ng_paste(void) {
+  if (naginata_config.os == NG_MAC) {
+    register_code(KC_LCMD);
+    wait_ms(100);
+    tap_code(KC_V);
+    wait_ms(100);
+    unregister_code(KC_LCMD);
+    wait_ms(100);
+  } else {
+    tap_code16(LCTL(KC_V));
+  }
+}
+
+static void ng_saihenkan(void) {
+  if (naginata_config.os == NG_MAC) {
+    tap_code(KC_LANGUAGE_1);
+    tap_code(KC_LANGUAGE_1);
+  } else {
+    tap_code(KC_INT4);
+  }
+}
+
+// 辞書アクションの実行
+static void ng_exec_action(uint8_t action, const char *kana) {
+  switch (action) {
+    case ACT_KANA:
+      send_string(kana);
+      break;
+    case ACT_UC:
+      ng_send_unicode_string(kana);
+      break;
+    case ACT_NG_ON:
+      naginata_on();
+      break;
+    case ACT_NG_OFF:
+      naginata_off();
+      break;
+    case ACT_LEFT:
+      tap_code(KC_LEFT);
+      break;
+    case ACT_RIGHT:
+      tap_code(KC_RIGHT);
+      break;
+    case ACT_UP:
+      tap_code(KC_UP);
+      break;
+    case ACT_DOWN:
+      tap_code(KC_DOWN);
+      break;
+    case ACT_S_LEFT:
+      tap_shifted(KC_LEFT, 1);
+      break;
+    case ACT_S_RIGHT:
+      tap_shifted(KC_RIGHT, 1);
+      break;
+    case ACT_S_UP:
+      tap_shifted(KC_UP, 1);
+      break;
+    case ACT_S_DOWN:
+      tap_shifted(KC_DOWN, 1);
+      break;
+    case ACT_S_LEFT7:
+      tap_shifted(KC_LEFT, 7);
+      break;
+    case ACT_S_RIGHT7:
+      tap_shifted(KC_RIGHT, 7);
+      break;
+    case ACT_S_UP7:
+      tap_shifted(KC_UP, 7);
+      break;
+    case ACT_S_DOWN7:
+      tap_shifted(KC_DOWN, 7);
+      break;
+    case ACT_HOME:
+      ng_home();
+      break;
+    case ACT_END:
+      ng_end();
+      break;
+    case ACT_S_HOME:
+      register_code(KC_LSFT);
+      ng_home();
+      unregister_code(KC_LSFT);
+      break;
+    case ACT_S_END:
+      register_code(KC_LSFT);
+      ng_end();
+      unregister_code(KC_LSFT);
+      break;
+    case ACT_SELECT_LINE:
+      ng_end();
+      register_code(KC_LSFT);
+      ng_home();
+      unregister_code(KC_LSFT);
+      break;
+    case ACT_DEL_TO_END:
+      register_code(KC_LSFT);
+      ng_end();
+      unregister_code(KC_LSFT);
+      tap_code(KC_BSPC);
+      break;
+    case ACT_ENT_END:
+      tap_code(KC_ENT);
+      ng_end();
+      break;
+    case ACT_S_ESC3:
+      tap_shifted(KC_ESC, 3);
+      break;
+    case ACT_CUT:
+      tap_os_key(LCTL(KC_X), LCMD(KC_X));
+      break;
+    case ACT_COPY:
+      tap_os_key(LCTL(KC_C), LCMD(KC_C));
+      break;
+    case ACT_PASTE:
+      ng_paste();
+      break;
+    case ACT_UNDO:
+      tap_os_key(LCTL(KC_Z), LCMD(KC_Z));
+      break;
+    case ACT_REDO:
+      tap_os_key(LCTL(KC_Y), LSFT(LCMD(KC_Z)));
+      break;
+    case ACT_SAVE:
+      tap_os_key(LCTL(KC_S), LCMD(KC_S));
+      break;
+    case ACT_KATAKANA:
+      tap_os_key(LCTL(KC_I), LCTL(KC_K));
+      break;
+    case ACT_HIRAGANA:
+      tap_os_key(LCTL(KC_U), LCTL(KC_J));
+      break;
+    case ACT_SAIHENKAN:
+      ng_saihenkan();
+      break;
+    case ACT_EOF:
+      tap_os_key(LCTL(KC_END), LCMD(KC_DOWN));
+      break;
+    case ACT_ELLIPSIS:
+      ng_send_unicode_string_P(PSTR("……"));
+      break;
+    case ACT_DASH:
+      ng_send_unicode_string_P(PSTR("――"));
+      break;
+    case ACT_MCW:
+      ng_send_unicode_string_P(PSTR("　　　×　　　×　　　×"));
+      tap_code(KC_ENT);
+      break;
+    case ACT_MCE:
+      ng_home();
+      tap_code(KC_RIGHT);
+      ng_end();
+      tap_repeat(KC_DEL, 2);
+      tap_code(KC_LEFT);
+      break;
+    case ACT_MCR:
+      ng_home();
+      tap_code(KC_ENT);
+      tap_code(KC_SPC);
+      tap_code(KC_LEFT);
+      break;
+    case ACT_MCD:
+      ng_home();
+      tap_code(KC_RIGHT);
+      ng_end();
+      tap_repeat(KC_DEL, 4);
+      tap_code(KC_LEFT);
+      break;
+    case ACT_MCF:
+      ng_home();
+      tap_code(KC_ENT);
+      tap_repeat(KC_SPC, 3);
+      tap_code(KC_LEFT);
+      break;
+    case ACT_MCG:
+      tap_repeat(KC_SPC, 3);
+      break;
+    case ACT_MCC:
+      ng_send_unicode_string_P(PSTR("」"));
+      tap_code(KC_ENT);
+      break;
+    case ACT_MCV:
+      ng_send_unicode_string_P(PSTR("」"));
+      tap_code(KC_ENT);
+      ng_send_unicode_string_P(PSTR("「"));
+      break;
+    case ACT_MCB:
+      ng_send_unicode_string_P(PSTR("」"));
+      tap_code(KC_ENT);
+      tap_code(KC_SPC);
+      break;
+  }
+}
+
+// キー入力を辞書から引いて出力する
+static void ng_type(const NGChord *chord) {
   #if defined(CONSOLE_ENABLE)
-    uprintf(">ng_type size=%u\n", keys->size);
+    uprintf(">ng_type count=%u\n", chord->count);
   #endif
-  if (keys->size == 0) return;
+  if (chord->count == 0) return;
 
-  naginata_kanamap bngdickana;
-
-  if (keys->size == 1 && keys->elements[0] == NG_SHFT2) {
+  // 右親指シフト(NG_SHFT2)の単押しはSpaceではなくEnterとして出力する
+  if (chord->count == 1 && chord->keys[0] == NG_SHFT2) {
     tap_code16(KC_ENT);
     return;
   }
 
-  bool ftype = false;
-  uint32_t keyset = 0UL;
-  for (int i = 0; i < keys->size; i++) {
-    keyset |= ng_key[keys->elements[i] - NG_Q];
-  }
-  for (int i = 0; i < sizeof ngdickana / sizeof bngdickana; i++) {
-    memcpy_P(&bngdickana, &ngdickana[i], sizeof(bngdickana));
-    if ((bngdickana.shift | bngdickana.douji) == keyset) {
-      if (bngdickana.kana[0] > 0) {
-        send_string(bngdickana.kana);
-      } else {
-        bngdickana.func();
-      }
-      ftype = true;
-      break;
+  uint32_t keyset = chord_bits(chord); // 検索対象の全キービット和
+  naginata_kanamap entry;              // PROGMEMから読み出す辞書エントリ
+  for (uint16_t i = 0; i < sizeof(ngdickana) / sizeof(ngdickana[0]); i++) {
+    memcpy_P(&entry, &ngdickana[i], sizeof(entry));
+    if ((shift_masks[entry.shift] | entry.douji) == keyset) {
+      ng_exec_action(entry.action, entry.kana);
+      #if defined(CONSOLE_ENABLE)
+        uprintf("<ng_type\n");
+      #endif
+      return;
     }
   }
-  // JIみたいにJIを含む同時押しはたくさんあるが、JIのみの同時押しがないとき
-  // 最後の１キーを別に分けて変換する
-  if (!ftype) {
-    // 修正: 1キーで一致しない場合はこれ以上分割できないので打ち切る。
-    if (keys->size <= 1) return;
-    NGList a, b;
-    initializeList(&a);
-    initializeList(&b);
-    for (int i = 0; i < keys->size - 1; i++) {
-      addToList(&a, keys->elements[i]);
-    }
-    addToList(&b, keys->elements[keys->size - 1]);
-    ng_type(&a);
-    ng_type(&b);
-  }
+
+  // 3キー同時押しの途中(例: M+Rは「しぇ(M+R+O)」の候補だがM+R単体の定義はない)で
+  // 離鍵された場合など、完全一致しないときは末尾1キーを切り離して再帰的に変換する
+  if (chord->count <= 1) return;
+  NGChord head = *chord; // 末尾を除いた先頭側チャンク
+  head.count--;
+  NGChord tail = { .keys = { chord->keys[chord->count - 1] }, .count = 1 }; // 切り離した末尾1キー
+  ng_type(&head);
+  ng_type(&tail);
 
   #if defined(CONSOLE_ENABLE)
     uprintf("<ng_type\n");
   #endif
 }
 
-// Helper function for counting matches/candidates
-static int count_kana_entries(NGList *keys, bool exact_match) {
-  if (keys->size == 0 || keys->size > 3) return 0;
+// 辞書内の完全一致数(exact_match=true)または前方一致候補数(exact_match=false)を返す(上限2)。
+// 戻り値の意味:
+//   0: 一致・候補なし(前のチャンクとは結合できない)
+//   1: 候補が1件に確定(そのまま出力可能)
+//   2: 複数候補あり、または続きのキー待ち(未完成なのでまだ確定しない)
+static int count_kana_entries(const NGChord *chord, bool exact_match) {
+  if (chord->count == 0 || chord->count > NG_MAX_KEYS) return 0;
 
-  naginata_kanamap bngdickana;
-  int count = 0;
-  uint32_t keyset0 = 0UL, keyset1 = 0UL, keyset2 = 0UL;
+  uint32_t k0 = ng_keybit(chord->keys[0]);                             // 1キー目のビット
+  uint32_t k1 = (chord->count >= 2) ? ng_keybit(chord->keys[1]) : 0UL; // 2キー目のビット(なければ0)
+  uint32_t k2 = (chord->count >= 3) ? ng_keybit(chord->keys[2]) : 0UL; // 3キー目のビット(なければ0)
+  uint32_t all = k0 | k1 | k2;                                         // 入力チャンク全体のビット和
 
-  // keysetを配列にしたらバイナリサイズが増えた
-  switch (keys->size) {
-    case 1:
-      keyset0 = ng_key[keys->elements[0] - NG_Q];
-      break;
-    case 2:
-      keyset0 = ng_key[keys->elements[0] - NG_Q];
-      keyset1 = ng_key[keys->elements[1] - NG_Q];
-      break;
-    default:
-      keyset0 = ng_key[keys->elements[0] - NG_Q];
-      keyset1 = ng_key[keys->elements[1] - NG_Q];
-      keyset2 = ng_key[keys->elements[2] - NG_Q];
-      break;
-  }
+  int count = 0;          // 見つかった一致・候補の件数
+  naginata_kanamap entry; // PROGMEMから読み出す辞書エントリ
+  for (uint16_t i = 0; i < sizeof(ngdickana) / sizeof(ngdickana[0]); i++) {
+    memcpy_P(&entry, &ngdickana[i], sizeof(entry));
+    uint32_t smask = shift_masks[entry.shift]; // このエントリのシフト部ビット集合
+    uint8_t slen = shift_lens[entry.shift];    // このエントリのシフト部キー数(0..2)
 
-  for (int i = 0; i < sizeof ngdickana / sizeof bngdickana; i++) {
-    memcpy_P(&bngdickana, &ngdickana[i], sizeof(bngdickana));
-    bool matches = false;
-
-    switch (keys->size) {
-      case 1:
-        if (exact_match) {
-          matches = (bngdickana.shift == keyset0) ||
-                   (bngdickana.shift == 0UL && bngdickana.douji == keyset0);
-        } else {
-          matches = ((bngdickana.shift & keyset0) == keyset0) ||
-                   (bngdickana.shift == 0UL && (bngdickana.douji & keyset0) == keyset0);
-        }
-        break;
-      case 2:
-        if (exact_match) {
-          matches = (bngdickana.shift == (keyset0 | keyset1)) ||
-                   (bngdickana.shift == keyset0 && bngdickana.douji == keyset1) ||
-                   (bngdickana.shift == 0UL && bngdickana.douji == (keyset0 | keyset1));
-        } else {
-          matches = (bngdickana.shift == (keyset0 | keyset1)) ||
-                   (bngdickana.shift == keyset0 && (bngdickana.douji & keyset1) == keyset1) ||
-                   (bngdickana.shift == 0UL && (bngdickana.douji & (keyset0 | keyset1)) == (keyset0 | keyset1));
-          // しぇ、ちぇ、など2キーで確定してはいけない
-          if (matches && (bngdickana.shift | bngdickana.douji) != (keyset0 | keyset1)) {
-            count = 2;
-          }
-        }
-        break;
-      default:
-        if (exact_match) {
-          matches = (bngdickana.shift == (keyset0 | keyset1) && bngdickana.douji == keyset2) ||
-                   (bngdickana.shift == keyset0 && bngdickana.douji == (keyset1 | keyset2)) ||
-                   (bngdickana.shift == 0UL && bngdickana.douji == (keyset0 | keyset1 | keyset2));
-        } else {
-          matches = (bngdickana.shift == (keyset0 | keyset1) && (bngdickana.douji & keyset2) == keyset2) ||
-                   (bngdickana.shift == keyset0 && (bngdickana.douji & (keyset1 | keyset2)) == (keyset1 | keyset2)) ||
-                   (bngdickana.shift == 0UL && (bngdickana.douji & (keyset0 | keyset1 | keyset2)) == (keyset0 | keyset1 | keyset2));
-        }
-        break;
+    // エントリのシフト長slenに応じて、押下順の先頭slenキーをシフト部(prefix)、
+    // 残りを順不同の同時押し部(rest)に分けて照合する
+    uint32_t prefix; // 入力の先頭slenキーのビット集合
+    uint32_t rest;   // 入力の残りキーのビット集合
+    if (slen == 0) {
+      prefix = 0UL;
+      rest = all;
+    } else if (slen == 1) {
+      prefix = k0;
+      rest = k1 | k2;
+    } else {
+      prefix = k0 | k1;
+      rest = k2;
     }
 
-    if (matches) {
-      count++;
-      if (count > 1) break;
+    if (exact_match) {
+      if (prefix == smask && rest == entry.douji) {
+        if (++count > 1) return count;
+      }
+    } else {
+      // prefixがシフト部の部分集合かつrestが同時押し部の部分集合なら前方一致候補
+      if ((prefix & ~smask) == 0UL && (rest & ~entry.douji) == 0UL) {
+        // まだキーが足りない未完成候補(しぇ・編集モードの2キー目など)があれば即確定させない
+        if (all != (smask | entry.douji)) return 2;
+        if (++count > 1) return count;
+      }
     }
   }
 
   return count;
-}
-
-static int number_of_matches(NGList *keys) {
-  #if defined(CONSOLE_ENABLE)
-    uprintf(">number_of_matches\n");
-  #endif
-
-  int result = count_kana_entries(keys, true);
-
-  #if defined(CONSOLE_ENABLE)
-    uprintf("<number_of_matches nom=%u\n", result);
-  #endif
-  return result;
-}
-
-static int number_of_candidates(NGList *keys) {
-  #if defined(CONSOLE_ENABLE)
-    uprintf(">number_of_candidates\n");
-  #endif
-
-  int result = count_kana_entries(keys, false);
-
-  #if defined(CONSOLE_ENABLE)
-    uprintf("<number_of_candidates noc=%u\n", result);
-  #endif
-  return result;
-}
-
-static void nofunc(void) {}
-
-static void ng_T(void) {
-  ng_left(1);
-}
-
-static void ng_Y(void) {
-  ng_right(1);
-}
-
-static void ng_ST(void) {
-  register_code(KC_LSFT);
-  ng_left(1);
-  unregister_code(KC_LSFT);
-}
-
-static void ng_SY(void) {
-  register_code(KC_LSFT);
-  ng_right(1);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_DFY(void) {
-  ng_home();
-}
-
-static void ngh_DFU(void) {
-  register_code(KC_LSFT);
-  ng_end();
-  unregister_code(KC_LSFT);
-  tap_code(KC_BSPC);
-}
-
-static void ngh_DFI(void) {
-  ng_saihenkan();
-}
-
-static void ngh_DFP(void) {
-  register_code(KC_LSFT);
-  tap_code(KC_ESC);
-  tap_code(KC_ESC);
-  tap_code(KC_ESC);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_DFH(void) {
-  tap_code(KC_ENT);
-  ng_end();
-}
-
-static void ngh_DFJ(void) {
-  ng_up(1);
-}
-
-static void ngh_DFK(void) {
-  register_code(KC_LSFT);
-  ng_up(1);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_DFL(void) {
-  register_code(KC_LSFT);
-  ng_up(7);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_DFSCLN(void) {
-  ng_katakana();
-}
-
-static void ngh_DFN(void) {
-  ng_end();
-}
-
-static void ngh_DFM(void) {
-  ng_down(1);
-}
-
-static void ngh_DFCOMM(void) {
-  register_code(KC_LSFT);
-  ng_down(1);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_DFDOT(void) {
-  register_code(KC_LSFT);
-  ng_down(7);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_DFSLSH(void) {
-  ng_hiragana();
-}
-
-static void ngh_JKQ(void) {
-  ng_eof();
-}
-
-static void ngh_JKW(void) {
-  ng_send_unicode_string_P(PSTR("／"));
-}
-
-static void ngh_JKR(void) {
-  ng_save();
-}
-
-static void ngh_JKT(void) {
-  tap_code(KC_SLASH);
-}
-
-static void ngh_JKA(void) {
-  ng_send_unicode_string_P(PSTR("……"));
-}
-
-static void ngh_JKS(void) {
-  ng_send_unicode_string_P(PSTR("『"));
-}
-
-static void ngh_JKD(void) {
-  ng_send_unicode_string_P(PSTR("？"));
-}
-
-static void ngh_JKF(void) {
-  ng_send_unicode_string_P(PSTR("「"));
-}
-
-static void ngh_JKG(void) {
-  ng_send_unicode_string_P(PSTR("（"));
-}
-
-static void ngh_JKZ(void) {
-  ng_send_unicode_string_P(PSTR("――"));
-}
-
-static void ngh_JKX(void) {
-  ng_send_unicode_string_P(PSTR("』"));
-}
-
-static void ngh_JKC(void) {
-  ng_send_unicode_string_P(PSTR("！"));
-}
-
-static void ngh_JKV(void) {
-  ng_send_unicode_string_P(PSTR("」"));
-}
-
-static void ngh_JKB(void) {
-  ng_send_unicode_string_P(PSTR("）"));
-}
-
-static void ngh_CVY(void) {
-  register_code(KC_LSFT);
-  ng_home();
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_CVU(void) {
-  ng_cut();
-}
-
-static void ngh_CVI(void) {
-  ng_saihenkan();
-}
-
-static void ngh_CVO(void) {
-  ng_paste();
-}
-
-static void ngh_CVP(void) {
-  ng_undo();
-}
-
-static void ngh_CVH(void) {
-  ng_copy();
-}
-
-static void ngh_CVJ(void) {
-  ng_left(1);
-}
-
-static void ngh_CVK(void) {
-  ng_right(1);
-}
-
-static void ngh_CVL(void) {
-  register_code(KC_LSFT);
-  ng_left(7);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_CVSCLN(void) {
-  register_code(KC_LSFT);
-  ng_right(7);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_CVN(void) {
-  register_code(KC_LSFT);
-  ng_end();
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_CVM(void) {
-  register_code(KC_LSFT);
-  ng_left(1);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_CVCOMM(void) {
-  register_code(KC_LSFT);
-  ng_right(1);
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_CVDOT(void) {
-  ng_end();
-  register_code(KC_LSFT);
-  ng_home();
-  unregister_code(KC_LSFT);
-}
-
-static void ngh_CVSLSH(void) {
-  ng_redo();
-}
-
-static void ngh_MCQ(void) {
-  ng_send_unicode_string_P(PSTR("｜"));
-}
-
-static void ngh_MCW(void) {
-  ng_send_unicode_string_P(PSTR("　　　×　　　×　　　×"));
-  tap_code(KC_ENT);
-}
-
-static void ngh_MCE(void) {
-  ng_home();
-  ng_right(1);
-  ng_end();
-  tap_code(KC_DEL);
-  tap_code(KC_DEL);
-  ng_left(1);
-}
-
-static void ngh_MCR(void) {
-  ng_home();
-  tap_code(KC_ENT);
-  tap_code(KC_SPC);
-  ng_left(1);
-}
-
-static void ngh_MCT(void) {
-  ng_send_unicode_string_P(PSTR("○"));
-}
-
-static void ngh_MCA(void) {
-  ng_send_unicode_string_P(PSTR("《"));
-}
-
-static void ngh_MCS(void) {
-  ng_send_unicode_string_P(PSTR("【"));
-}
-
-static void ngh_MCD(void) {
-  ng_home();
-  ng_right(1);
-  ng_end();
-  tap_code(KC_DEL);
-  tap_code(KC_DEL);
-  tap_code(KC_DEL);
-  tap_code(KC_DEL);
-  ng_left(1);
-}
-
-static void ngh_MCF(void) {
-  ng_home();
-  tap_code(KC_ENT);
-  tap_code(KC_SPC);
-  tap_code(KC_SPC);
-  tap_code(KC_SPC);
-  ng_left(1);
-}
-
-static void ngh_MCG(void) {
-  tap_code(KC_SPC);
-  tap_code(KC_SPC);
-  tap_code(KC_SPC);
-}
-
-static void ngh_MCZ(void) {
-  ng_send_unicode_string_P(PSTR("》"));
-}
-
-static void ngh_MCX(void) {
-  ng_send_unicode_string_P(PSTR("】"));
-}
-
-static void ngh_MCC(void) {
-  ng_send_unicode_string_P(PSTR("」"));
-  tap_code(KC_ENT);
-}
-
-static void ngh_MCV(void) {
-  ng_send_unicode_string_P(PSTR("」"));
-  tap_code(KC_ENT);
-  ng_send_unicode_string_P(PSTR("「"));
-}
-
-static void ngh_MCB(void) {
-  ng_send_unicode_string_P(PSTR("」"));
-  tap_code(KC_ENT);
-  tap_code(KC_SPC);
-}
-
-static void ng_cut(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_X));
-      break;
-    case NG_MAC:
-      tap_code16(LCMD(KC_X));
-      break;
-  }
-}
-
-static void ng_copy(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_C));
-      break;
-    case NG_MAC:
-      tap_code16(LCMD(KC_C));
-      break;
-  }
-}
-
-static void ng_paste(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_V));
-      break;
-    case NG_MAC:
-      register_code(KC_LCMD);
-      wait_ms(100);
-      tap_code(KC_V);
-      wait_ms(100);
-      unregister_code(KC_LCMD);
-      wait_ms(100);
-      break;
-  }
-}
-
-
-static void ng_up(uint8_t c) {
-  for (uint8_t i = 0; i < c; i++) {
-    tap_code(KC_UP);
-  }
-}
-
-static void ng_down(uint8_t c) {
-  for (uint8_t i = 0; i < c; i++) {
-    tap_code(KC_DOWN);
-  }
-}
-
-static void ng_left(uint8_t c) {
-  for (uint8_t i = 0; i < c; i++) {
-    tap_code(KC_LEFT);
-  }
-}
-
-static void ng_right(uint8_t c) {
-  for (uint8_t i = 0; i < c; i++) {
-    tap_code(KC_RIGHT);
-  }
-}
-
-static __attribute__((unused)) void ng_prev_char(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      if (naginata_config.tategaki) {
-        ng_up(1);
-      } else {
-        ng_left(1);
-      }
-      return;
-    case NG_MAC:
-      tap_code16(LCTL(KC_B));
-      return;
-    }
-}
-
-static __attribute__((unused)) void ng_next_char(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      if (naginata_config.tategaki) {
-        ng_down(1);
-      } else {
-        ng_right(1);
-      }
-      return;
-    case NG_MAC:
-      tap_code16(LCTL(KC_F));
-      return;
-    }
-}
-
-static __attribute__((unused)) void ng_next_row(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      if (naginata_config.tategaki) {
-        ng_left(1);
-      } else {
-        ng_down(1);
-      }
-      return;
-    case NG_MAC:
-      tap_code16(LCTL(KC_N));
-      return;
-    }
-}
-
-static __attribute__((unused)) void ng_prev_row(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      if (naginata_config.tategaki) {
-        ng_right(1);
-      } else {
-        ng_up(1);
-      }
-      return;
-    case NG_MAC:
-      tap_code16(LCTL(KC_P));
-      return;
-    }
-}
-
-static void ng_home(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code(KC_HOME);
-      break;
-    case NG_MAC:
-      tap_code16(LCTL(KC_A));
-      break;
-  }
-}
-
-static void ng_end(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code(KC_END);
-      break;
-    case NG_MAC:
-      tap_code16(LCTL(KC_E));
-      break;
-  }
-}
-
-static void ng_katakana(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_I));
-      break;
-    case NG_MAC:
-      tap_code16(LCTL(KC_K));
-      break;
-  }
-}
-
-static void ng_save(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_S));
-      break;
-    case NG_MAC:
-      tap_code16(LCMD(KC_S));
-      break;
-  }
-}
-
-static void ng_hiragana(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_U));
-      break;
-    case NG_MAC:
-      tap_code16(LCTL(KC_J));
-      break;
-  }
-}
-
-static void ng_redo(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_Y));
-      break;
-    case NG_MAC:
-      tap_code16(LSFT(LCMD(KC_Z)));
-      break;
-  }
-}
-
-static void ng_undo(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_Z));
-      break;
-    case NG_MAC:
-      tap_code16(LCMD(KC_Z));
-      break;
-  }
-}
-
-static void ng_saihenkan(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code(KC_INT4);
-      break;
-    case NG_MAC:
-      tap_code(KC_LANGUAGE_1);
-      tap_code(KC_LANGUAGE_1);
-      break;
-  }
-}
-
-static void ng_eof(void) {
-  switch (naginata_config.os) {
-    case NG_WIN:
-    case NG_LINUX:
-      tap_code16(LCTL(KC_END));
-      break;
-    case NG_MAC:
-      tap_code16(LCMD(KC_DOWN));
-      break;
-  }
 }
